@@ -568,8 +568,39 @@ fn fs_disc_pick(in: DiscVsOut) -> @location(0) vec4<u32> {
         text.Append (SceneTail) |> ignore
         text.ToString ()
 
-    let private commentPattern =
-        Regex (@"//[^\n]*|/\*[\s\S]*?\*/", RegexOptions.CultureInvariant)
+    let private stripComments (source: string) =
+        let code = StringBuilder ()
+        let mutable depth = 0
+        let mutable line = false
+        let mutable i = 0
+
+        while i < source.Length do
+            let c = source[i]
+            let next = if i + 1 < source.Length then source[i + 1] else char 0
+
+            if line then
+                if c = '\r' || c = '\n' then
+                    line <- false
+            elif c = '/' && next = '*' then
+                if depth = 0 then
+                    code.Append (' ') |> ignore
+
+                depth <- depth + 1
+                i <- i + 1
+            elif depth > 0 then
+                if c = '*' && next = '/' then
+                    depth <- depth - 1
+                    i <- i + 1
+            elif c = '/' && next = '/' then
+                code.Append (' ') |> ignore
+                line <- true
+                i <- i + 1
+            else
+                code.Append (c) |> ignore
+
+            i <- i + 1
+
+        code.ToString ()
 
     let private functionPattern =
         Regex (@"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)", RegexOptions.CultureInvariant)
@@ -581,7 +612,7 @@ fn fs_disc_pick(in: DiscVsOut) -> @location(0) vec4<u32> {
     let internal planSceneEntryPoints (wgsl: string) : Result<SceneEntryPlan, string> =
         let names = HashSet<string>(StringComparer.Ordinal)
 
-        for m in functionPattern.Matches (commentPattern.Replace (wgsl, " ")) do
+        for m in functionPattern.Matches (stripComments wgsl) do
             names.Add m.Groups[1].Value |> ignore
 
         let has (name: string) =

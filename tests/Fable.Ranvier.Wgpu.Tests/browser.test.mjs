@@ -474,6 +474,8 @@ for (const backend of BACKENDS) {
     assert.equal(result.emptyDraws, 0);
     near(result.emptyPixel, [0, 102, 0, 255], 2, "empty RenderPasses clears to explicit clearColor");
     assert.equal(result.nullPassesThrows, true);
+    assert.equal(result.foreignThrows, true);
+    assert.equal(result.staleMeshThrows, true);
     assert.equal(result.disposedThrows, true);
   });
 }

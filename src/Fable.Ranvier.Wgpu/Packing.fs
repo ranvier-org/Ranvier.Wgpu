@@ -9,8 +9,7 @@ open Fable.Core
 /// Vertex and instance records are written into it in the byte layout of the .NET structs and uploaded from it.
 /// </summary>
 /// <remarks>
-/// A context has one, shared by its meshes and batches: an upload copies the bytes out before it returns, so
-/// the next write can reuse them. It grows by doubling and never shrinks.
+/// Mesh uploads share context staging. Each dynamic batch packs into its own retained shadow buffer.
 /// </remarks>
 [<NoEquality; NoComparison>]
 type internal PackBuffer =
@@ -62,6 +61,10 @@ module internal Packing =
     [<Literal>]
     let UserUniformFloats = 64
 
+    let grownCapacity stride capacity needed =
+        let doubled = min (int64 Int32.MaxValue / int64 stride) (int64 capacity * 2L)
+        max needed (int doubled)
+
     /// <summary>Creates a staging buffer of <c>bytes</c> bytes, a multiple of 4.</summary>
     let create (bytes: int) : PackBuffer =
         let data = JS.Constructors.ArrayBuffer.Create bytes
@@ -77,7 +80,9 @@ module internal Packing =
         let capacity = buffer.Buffer.byteLength
 
         if bytes > capacity then
-            let data = JS.Constructors.ArrayBuffer.Create (max bytes (capacity * 2))
+            let data =
+                JS.Constructors.ArrayBuffer.Create (grownCapacity 4 (capacity / 4) (bytes / 4) * 4)
+
             buffer.Buffer <- data
             buffer.F32 <- JS.Constructors.Float32Array.Create data
             buffer.U32 <- JS.Constructors.Uint32Array.Create data
@@ -85,7 +90,7 @@ module internal Packing =
     /// <summary>Writes mesh vertices from the start of the buffer.</summary>
     let vertices (buffer: PackBuffer) (source: ReadOnlySpan<Vertex3D>) : int =
         let count = source.Length
-        ensure buffer (count * VertexBytes)
+        ensure buffer (BufferSize.bytes count VertexBytes)
         let f = buffer.F32
 
         for i = 0 to count - 1 do
@@ -107,16 +112,15 @@ module internal Packing =
 
         count * VertexBytes
 
-    /// <summary>Writes instances from the start of the buffer.</summary>
-    let instances (buffer: PackBuffer) (source: ReadOnlySpan<Instance3D>) : int =
+    /// <summary>Writes instances at a word offset in a preallocated buffer.</summary>
+    let instancesAt (firstWord: int) (buffer: PackBuffer) (source: ReadOnlySpan<Instance3D>) : int =
         let count = source.Length
-        ensure buffer (count * InstanceBytes)
         let f = buffer.F32
         let u = buffer.U32
 
         for i = 0 to count - 1 do
             let s = source[i]
-            let o = i * 24
+            let o = firstWord + i * 24
             let c0 = s.ModelCol0
             let c1 = s.ModelCol1
             let c2 = s.ModelCol2
@@ -149,6 +153,10 @@ module internal Packing =
 
         count * InstanceBytes
 
+    let instances (buffer: PackBuffer) (source: ReadOnlySpan<Instance3D>) =
+        ensure buffer (BufferSize.bytes source.Length InstanceBytes)
+        instancesAt 0 buffer source
+
     // `SetSingle` writes through this one-element array, so there is one instance writer.
     let private single: Instance3D array = [| Instance3D () |]
 
@@ -157,14 +165,13 @@ module internal Packing =
         single[0] <- source
         instances buffer (ReadOnlySpan<Instance3D>(single))
 
-    /// <summary>Writes the first <c>count</c> line endpoints from the start of the buffer.</summary>
-    let lineVertices (buffer: PackBuffer) (source: ReadOnlySpan<LineVertex3D>) (count: int) : int =
-        ensure buffer (count * LineVertexBytes)
+    /// <summary>Writes the first <c>count</c> line endpoints at a word offset in a preallocated buffer.</summary>
+    let lineVerticesAt (firstWord: int) (buffer: PackBuffer) (source: ReadOnlySpan<LineVertex3D>) (count: int) : int =
         let f = buffer.F32
 
         for i = 0 to count - 1 do
             let s = source[i]
-            let o = i * 8
+            let o = firstWord + i * 8
             let p = s.Position
             let c = s.Color
             f[o] <- p.X
@@ -178,16 +185,19 @@ module internal Packing =
 
         count * LineVertexBytes
 
-    /// <summary>Writes disc instances from the start of the buffer.</summary>
-    let discs (buffer: PackBuffer) (source: ReadOnlySpan<DiscInstance3D>) : int =
+    let lineVertices (buffer: PackBuffer) (source: ReadOnlySpan<LineVertex3D>) (count: int) =
+        ensure buffer (BufferSize.bytes count LineVertexBytes)
+        lineVerticesAt 0 buffer source count
+
+    /// <summary>Writes disc instances at a word offset in a preallocated buffer.</summary>
+    let discsAt (firstWord: int) (buffer: PackBuffer) (source: ReadOnlySpan<DiscInstance3D>) : int =
         let count = source.Length
-        ensure buffer (count * DiscBytes)
         let f = buffer.F32
         let u = buffer.U32
 
         for i = 0 to count - 1 do
             let s = source[i]
-            let o = i * 16
+            let o = firstWord + i * 16
             let center = s.CenterRadiusPx
             let fill = s.FillColor
             let arc = s.ArcParams
@@ -209,6 +219,10 @@ module internal Packing =
             f[o + 15] <- s.TrackAlpha
 
         count * DiscBytes
+
+    let discs (buffer: PackBuffer) (source: ReadOnlySpan<DiscInstance3D>) =
+        ensure buffer (BufferSize.bytes source.Length DiscBytes)
+        discsAt 0 buffer source
 
     /// <summary>
     /// Writes the scene uniform block for a target of <c>width</c> by <c>height</c> pixels: the view-projection

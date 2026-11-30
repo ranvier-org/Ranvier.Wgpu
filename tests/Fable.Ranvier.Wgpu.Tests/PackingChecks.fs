@@ -405,6 +405,7 @@ let viewportRectCheck () =
     let zeroHThrows =
         throwsOutOfRange (fun () -> ViewportRect.create 0 0 10 0 |> ignore)
 
+    let wide = ViewportRect.create 1 1 Int32.MaxValue Int32.MaxValue
     let leftVp = ViewportRect.create 0 0 160 200
     let rightVp = ViewportRect.create 160 0 160 200
 
@@ -413,6 +414,7 @@ let viewportRectCheck () =
         negYThrows = negYThrows
         zeroWThrows = zeroWThrows
         zeroHThrows = zeroHThrows
+        wideContains = wide.Contains (1, Int32.MaxValue)
         leftOrigin = leftVp.Contains (0, 0)
         leftMaxInside = leftVp.Contains (159, 199)
         leftRightEdge = leftVp.Contains (160, 100)

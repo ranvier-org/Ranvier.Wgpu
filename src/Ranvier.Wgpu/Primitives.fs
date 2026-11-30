@@ -195,18 +195,17 @@ type MeshBuilder() =
             for i = 0 to nPts - 1 do
                 let p = points[i]
 
-                let tangent =
-                    if i = 0 then
-                        Vector3.Normalize (points[1] - points[0])
-                    elif i = nPts - 1 then
-                        Vector3.Normalize (points[nPts - 1] - points[nPts - 2])
-                    else
-                        let d = points[i + 1] - points[i - 1]
+                let d =
+                    points[min (nPts - 1) (i + 1)]
+                    - points[max 0 (i - 1)]
 
-                        if d.LengthSquared () > 1e-8f then
-                            Vector3.Normalize d
-                        else
-                            Vector3.UnitY
+                let tolerance = if i = 0 || i = nPts - 1 then 0f else 1e-8f
+
+                let tangent =
+                    if d.LengthSquared () > tolerance then
+                        Vector3.Normalize d
+                    else
+                        Vector3.UnitY
 
                 let fallback =
                     if MathF.Abs (Vector3.Dot (tangent, prevUp)) > 0.94f then

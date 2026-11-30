@@ -142,9 +142,14 @@ type WgpuContext
 
     do initOnce.Force ()
 
-    let mutable disposed = false
+    let owner = ContextOwner ()
     let mutable curWidth = max 1 (defaultArg initialWidth 960)
     let mutable curHeight = max 1 (defaultArg initialHeight 708)
+
+    let paddedStride w =
+        BufferSize.narrow ((int64 w * 4L + 255L) &&& ~~~255L)
+
+    do paddedStride curWidth |> ignore
     let wgslCode = defaultArg customWgsl Shaders.DefaultSceneWgsl
 
     // Decided from the text before any native handle exists, so a shader that cannot work costs nothing to reject.
@@ -1153,6 +1158,7 @@ type WgpuContext
         tex, view
 
     let allocateTargets (w: int) (h: int) =
+        let stride = paddedStride w
         destroyTargets ()
         curWidth <- max 1 w
         curHeight <- max 1 h
@@ -1198,7 +1204,7 @@ type WgpuContext
 
         pickDepthTex <- t5
         pickDepthView <- v5
-        paddedBytesPerRow <- uint32 (((curWidth * 4) + 255) &&& ~~~255)
+        paddedBytesPerRow <- uint32 stride
 
     let ensureReadbackBuffer () =
         if readbackBuffer = 0n then
@@ -1220,7 +1226,7 @@ type WgpuContext
         readbackBuffer
 
     let ensureRgbaPixels () =
-        let needed = curWidth * curHeight * 4
+        let needed = BufferSize.bytes (BufferSize.bytes curWidth 4) curHeight
 
         if rgbaPixels.Length <> needed then
             rgbaPixels <- Array.zeroCreate<byte> needed
@@ -1242,41 +1248,20 @@ type WgpuContext
                         Width = ctxW
                         Height = ctxH
                     }
-            | ValueSome vp ->
-                let x0 = max 0 vp.X
-                let y0 = max 0 vp.Y
-                let x1 = int (min (int64 ctxW) (int64 vp.X + int64 vp.Width))
-                let y1 = int (min (int64 ctxH) (int64 vp.Y + int64 vp.Height))
-                let w = x1 - x0
-                let h = y1 - y0
-
-                if w <= 0 || h <= 0 then
-                    ValueNone
-                else
-                    ValueSome
-                        {
-                            X = x0
-                            Y = y0
-                            Width = w
-                            Height = h
-                        }
+            | ValueSome vp -> ViewportRect.clip ctxW ctxH vp
 
     let writeClearQuad (color: RgbaColor) =
         let ca = Math.Clamp (color.A, 0.0f, 1.0f)
         let premul = Vector4 (color.R * ca, color.G * ca, color.B * ca, ca)
 
-        let verts =
-            [|
-                ClearVertex (Pos = Vector2 (-1.0f, -1.0f), Color = premul)
-                ClearVertex (Pos = Vector2 (1.0f, -1.0f), Color = premul)
-                ClearVertex (Pos = Vector2 (1.0f, 1.0f), Color = premul)
-                ClearVertex (Pos = Vector2 (-1.0f, -1.0f), Color = premul)
-                ClearVertex (Pos = Vector2 (1.0f, 1.0f), Color = premul)
-                ClearVertex (Pos = Vector2 (-1.0f, 1.0f), Color = premul)
-            |]
-
-        use p = fixed verts
-        wgpuQueueWriteBuffer (queue, clearVertexBuffer, 0uL, NativePtr.toNativeInt p, unativeint (verts.Length * sizeof<ClearVertex>))
+        let p = NativePtr.stackalloc<ClearVertex> 6
+        NativePtr.set p 0 (ClearVertex (Pos = Vector2 (-1.0f, -1.0f), Color = premul))
+        NativePtr.set p 1 (ClearVertex (Pos = Vector2 (1.0f, -1.0f), Color = premul))
+        NativePtr.set p 2 (ClearVertex (Pos = Vector2 (1.0f, 1.0f), Color = premul))
+        NativePtr.set p 3 (ClearVertex (Pos = Vector2 (-1.0f, -1.0f), Color = premul))
+        NativePtr.set p 4 (ClearVertex (Pos = Vector2 (1.0f, 1.0f), Color = premul))
+        NativePtr.set p 5 (ClearVertex (Pos = Vector2 (-1.0f, 1.0f), Color = premul))
+        wgpuQueueWriteBuffer (queue, clearVertexBuffer, 0uL, NativePtr.toNativeInt p, unativeint (6 * sizeof<ClearVertex>))
 
     let writeSceneUniforms (vpWidth: int) (vpHeight: int) (camera: Camera3D) (lighting: LightingRig) (sectionPlane: SectionPlane) =
         let mutable u = GpuSceneUniforms ()
@@ -1290,6 +1275,15 @@ type WgpuContext
         u.SectionStyle <- Vector4 (lighting.SectionContourColor, lighting.SectionContourWidth)
         wgpuQueueWriteBuffer (queue, uniformBuffer, 0uL, addrOf &u, unativeint sizeof<GpuSceneUniforms>)
 
+    let bindMesh pass (mesh: MeshHandle) (vertex: byref<nativeint>) (index: byref<nativeint>) =
+        if vertex <> mesh.VertexBuffer then
+            vertex <- mesh.VertexBuffer
+            wgpuRenderPassEncoderSetVertexBuffer (pass, 0u, vertex, 0uL, mesh.VertexBytes)
+
+        if index <> mesh.IndexBuffer then
+            index <- mesh.IndexBuffer
+            wgpuRenderPassEncoderSetIndexBuffer (pass, index, WGPUIndexFormat_Uint32, 0uL, mesh.IndexBytes)
+
     let encodeInstanceBatches
         (pass: nativeint)
         (batchSpan: ReadOnlySpan<InstanceBatch>)
@@ -1297,6 +1291,8 @@ type WgpuContext
         (wantBeforeLines: bool)
         (cullPipe: nativeint)
         (doublePipe: nativeint)
+        (vertex: byref<nativeint>)
+        (index: byref<nativeint>)
         (lastPipeline: byref<nativeint>)
         (drawCalls: byref<int>)
         (totalInstances: byref<int>)
@@ -1318,9 +1314,8 @@ type WgpuContext
                     wgpuRenderPassEncoderSetPipeline (pass, pipe)
                     lastPipeline <- pipe
 
-                wgpuRenderPassEncoderSetVertexBuffer (pass, 0u, b.Mesh.VertexBuffer, 0uL, b.Mesh.VertexBytes)
+                bindMesh pass b.Mesh &vertex &index
                 wgpuRenderPassEncoderSetVertexBuffer (pass, 1u, b.InstanceBuffer, 0uL, b.ActiveBytes)
-                wgpuRenderPassEncoderSetIndexBuffer (pass, b.Mesh.IndexBuffer, WGPUIndexFormat_Uint32, 0uL, b.Mesh.IndexBytes)
                 wgpuRenderPassEncoderDrawIndexed (pass, b.Mesh.IndexCount, uint32 b.Count, 0u, 0, 0u)
                 drawCalls <- drawCalls + 1
                 totalInstances <- totalInstances + b.Count
@@ -1331,6 +1326,9 @@ type WgpuContext
         (clearColorOpt: RgbaColor voption)
         (resolveTargetView: nativeint)
         : struct (int64 * int64 * int * int * int) =
+        for scene in passes do
+            scene.Validate (owner)
+
         renderCalls <- renderCalls + max 1 passes.Length
         let t0 = Stopwatch.GetTimestamp ()
         let mutable drawCalls = 0
@@ -1459,6 +1457,8 @@ type WgpuContext
                         wgpuRenderPassEncoderSetViewport (pass, float32 vp.X, float32 vp.Y, float32 vp.Width, float32 vp.Height, 0.0f, 1.0f)
                         wgpuRenderPassEncoderSetScissorRect (pass, uint32 vp.X, uint32 vp.Y, uint32 vp.Width, uint32 vp.Height)
 
+                        let mutable vertex = 0n
+                        let mutable index = 0n
                         let mutable lastPipeline = 0n
 
                         if subClearOpt.IsSome then
@@ -1481,6 +1481,8 @@ type WgpuContext
                             false
                             opaqueCullPipeline
                             opaqueDoublePipeline
+                            &vertex
+                            &index
                             &lastPipeline
                             &drawCalls
                             &totalInstances
@@ -1494,6 +1496,8 @@ type WgpuContext
                             true
                             blendCullPipeline
                             blendDoublePipeline
+                            &vertex
+                            &index
                             &lastPipeline
                             &drawCalls
                             &totalInstances
@@ -1509,6 +1513,7 @@ type WgpuContext
                                         wgpuRenderPassEncoderSetPipeline (pass, linePipeline)
                                         lastPipeline <- linePipeline
 
+                                    vertex <- lb.VertexBuffer
                                     wgpuRenderPassEncoderSetVertexBuffer (pass, 0u, lb.VertexBuffer, 0uL, lb.ActiveBytes)
                                     wgpuRenderPassEncoderDraw (pass, uint32 lb.VertexCount, 1u, 0u, 0u)
                                     drawCalls <- drawCalls + 1
@@ -1521,6 +1526,8 @@ type WgpuContext
                             false
                             blendCullPipeline
                             blendDoublePipeline
+                            &vertex
+                            &index
                             &lastPipeline
                             &drawCalls
                             &totalInstances
@@ -1559,7 +1566,7 @@ type WgpuContext
         submitScenePasses (MemoryMarshal.CreateReadOnlySpan (&s, 1)) ValueNone resolveTargetView
 
     let stageAndCopyResolveToSpan (destination: Span<byte>) =
-        let requiredBytes = curWidth * curHeight * 4
+        let requiredBytes = BufferSize.bytes (BufferSize.bytes curWidth 4) curHeight
 
         if destination.Length < requiredBytes then
             invalidArg (nameof destination) $"Destination span length {destination.Length} is smaller than required {requiredBytes} bytes."
@@ -1619,7 +1626,7 @@ type WgpuContext
 
                 for y = 0 to curHeight - 1 do
                     let srcRow =
-                        ReadOnlySpan<byte>((mappedPtr + nativeint (y * stride)).ToPointer(), unpaddedRow)
+                        ReadOnlySpan<byte>((mappedPtr + nativeint (int64 y * int64 stride)).ToPointer(), unpaddedRow)
 
                     srcRow.CopyTo (dst.Slice (y * unpaddedRow, unpaddedRow))
 
@@ -1721,7 +1728,7 @@ type WgpuContext
     member _.FramesDelivered = framesDelivered
 
     /// <summary>True after `Dispose` has released native WebGPU handles.</summary>
-    member _.IsDisposed = disposed
+    member _.IsDisposed = owner.IsDisposed
 
     member internal _.InstanceHandle = instance
     member internal _.AdapterHandle = adapter
@@ -1734,6 +1741,7 @@ type WgpuContext
 
     /// <summary>Resizes the offscreen 4x-MSAA, resolve, and GPU-picking targets when dimensions change.</summary>
     member _.Resize(width: int, height: int) =
+        owner.CheckLive ()
         let w = max 1 width
         let h = max 1 height
 
@@ -1742,18 +1750,30 @@ type WgpuContext
 
     /// <summary>Uploads CPU `MeshData` into dynamic GPU vertex and index buffers.</summary>
     member _.UploadMesh(mesh: MeshData) : MeshHandle =
-        new MeshHandle (device, queue, mesh)
+        owner.CheckLive ()
+        new MeshHandle (owner, device, queue, mesh)
 
     /// <summary>Creates a dynamic hardware-instanced draw batch bound to `mesh`.</summary>
     member _.CreateBatch(mesh: MeshHandle, ?blendMode: BlendMode, ?doubleSided: bool, ?drawBeforeLines: bool) : InstanceBatch =
-        new InstanceBatch (device, queue, mesh, defaultArg blendMode BlendMode.Opaque, defaultArg doubleSided false, defaultArg drawBeforeLines false)
+        owner.CheckLive ()
+        mesh.Validate (owner)
+
+        new InstanceBatch (
+            owner,
+            device,
+            queue,
+            mesh,
+            defaultArg blendMode BlendMode.Opaque,
+            defaultArg doubleSided false,
+            defaultArg drawBeforeLines false
+        )
 
     /// <summary>Creates a hardware-instanced batch bound to `mesh` and populates it with one initial instance.</summary>
     /// <exception cref="T:System.ObjectDisposedException">The context is disposed.</exception>
     member this.CreateSingleBatch
         (mesh: MeshHandle, ?blendMode: BlendMode, ?doubleSided: bool, ?drawBeforeLines: bool, ?instance: Instance3D)
         : InstanceBatch =
-        if disposed then
+        if owner.IsDisposed then
             raise (ObjectDisposedException (nameof WgpuContext))
 
         let batch =
@@ -1764,11 +1784,13 @@ type WgpuContext
 
     /// <summary>Creates a dynamic 4x-MSAA 3D hairline batch.</summary>
     member _.CreateLineBatch() : LineBatch =
-        new LineBatch (device, queue)
+        owner.CheckLive ()
+        new LineBatch (owner, device, queue)
 
     /// <summary>Creates a dynamic camera-facing SDF disc and verification-arc billboard batch.</summary>
     member _.CreateDiscBatch() : DiscBatch =
-        new DiscBatch (device, queue)
+        owner.CheckLive ()
+        new DiscBatch (owner, device, queue)
 
     /// <summary>
     /// Writes application data into the user uniform block, starting at slot 0. A shader reads it as
@@ -1781,7 +1803,7 @@ type WgpuContext
     /// <exception cref="T:System.ArgumentException">More values than the block has slots.</exception>
     /// <exception cref="T:System.ObjectDisposedException">The context is disposed.</exception>
     member _.SetUserUniforms(values: ReadOnlySpan<Vector4>) =
-        if disposed then
+        if owner.IsDisposed then
             raise (ObjectDisposedException (nameof WgpuContext))
 
         if values.Length > Shaders.UserUniformSlots then
@@ -1802,7 +1824,7 @@ type WgpuContext
     /// <exception cref="T:System.ArgumentOutOfRangeException">The slot is outside the block.</exception>
     /// <exception cref="T:System.ObjectDisposedException">The context is disposed.</exception>
     member _.SetUserUniform(slot: int, value: Vector4) =
-        if disposed then
+        if owner.IsDisposed then
             raise (ObjectDisposedException (nameof WgpuContext))
 
         if slot < 0 || slot >= Shaders.UserUniformSlots then
@@ -1832,7 +1854,7 @@ type WgpuContext
 
     /// <summary>Executes a zero-allocation `ScenePass` purely in GPU VRAM without staging or mapping a CPU readback buffer.</summary>
     member internal _.RenderGpuPass(pass: ScenePass, ?resolveViewOverride: nativeint) : FrameMetrics =
-        if disposed then
+        if owner.IsDisposed then
             raise (ObjectDisposedException (nameof WgpuContext))
 
         let targetView = defaultArg resolveViewOverride resolveColorView
@@ -1853,7 +1875,7 @@ type WgpuContext
 
     /// <summary>Executes multiple `ScenePass` items sequentially in GPU VRAM without staging or mapping a CPU readback buffer.</summary>
     member internal _.RenderGpuPasses(passes: ReadOnlySpan<ScenePass>, ?clearColor: RgbaColor, ?resolveViewOverride: nativeint) : FrameMetrics =
-        if disposed then
+        if owner.IsDisposed then
             raise (ObjectDisposedException (nameof WgpuContext))
 
         let targetView = defaultArg resolveViewOverride resolveColorView
@@ -1898,7 +1920,7 @@ type WgpuContext
 
     /// <summary>Renders `pass` and copies unpremultiplied RGBA8 pixels directly into caller-supplied `destination`.</summary>
     member _.RenderInto(pass: ScenePass, destination: Span<byte>) : FrameMetrics =
-        if disposed then
+        if owner.IsDisposed then
             raise (ObjectDisposedException (nameof WgpuContext))
 
         let struct (t0, t1, drawCalls, totalInstances, totalTris) =
@@ -1919,7 +1941,7 @@ type WgpuContext
 
     /// <summary>Renders `passes` sequentially and copies unpremultiplied RGBA8 pixels directly into caller-supplied `destination`.</summary>
     member _.RenderPassesInto(passes: ReadOnlySpan<ScenePass>, destination: Span<byte>, ?clearColor: RgbaColor) : FrameMetrics =
-        if disposed then
+        if owner.IsDisposed then
             raise (ObjectDisposedException (nameof WgpuContext))
 
         let clearOpt =
@@ -1945,11 +1967,13 @@ type WgpuContext
 
     /// <summary>Renders a zero-allocation `ScenePass` and updates `RgbaPixels` on the CPU.</summary>
     member this.Render(pass: ScenePass) : FrameMetrics =
+        owner.CheckLive ()
         let buf = ensureRgbaPixels ()
         this.RenderInto (pass, Span<byte>(buf))
 
     /// <summary>Renders multiple `ScenePass` items sequentially into the framebuffer and updates `RgbaPixels` on the CPU.</summary>
     member this.RenderPasses(passes: ReadOnlySpan<ScenePass>, ?clearColor: RgbaColor) : FrameMetrics =
+        owner.CheckLive ()
         let buf = ensureRgbaPixels ()
         this.RenderPassesInto (passes, Span<byte>(buf), ?clearColor = clearColor)
 
@@ -1981,8 +2005,10 @@ type WgpuContext
     /// returning the hit `PickId` and exact 3D `WorldPosition` or `ValueNone`.
     /// </summary>
     member _.Pick(px: int, py: int, scene: ScenePass) : PickHit voption =
-        if disposed then
+        if owner.IsDisposed then
             raise (ObjectDisposedException (nameof WgpuContext))
+
+        scene.Validate (owner)
 
         let outsideViewport =
             match scene.Viewport with
@@ -2042,6 +2068,8 @@ type WgpuContext
                 wgpuRenderPassEncoderSetScissorRect (pass, uint32 px, uint32 py, 1u, 1u)
                 wgpuRenderPassEncoderSetBindGroup (pass, 0u, bindGroup, 0un, 0n)
 
+                let mutable vertex = 0n
+                let mutable index = 0n
                 let mutable lastPipe = 0n
                 let batchSpan = scene.Batches.Span
 
@@ -2059,9 +2087,8 @@ type WgpuContext
                             wgpuRenderPassEncoderSetPipeline (pass, pipe)
                             lastPipe <- pipe
 
-                        wgpuRenderPassEncoderSetVertexBuffer (pass, 0u, b.Mesh.VertexBuffer, 0uL, b.Mesh.VertexBytes)
+                        bindMesh pass b.Mesh &vertex &index
                         wgpuRenderPassEncoderSetVertexBuffer (pass, 1u, b.InstanceBuffer, 0uL, b.ActiveBytes)
-                        wgpuRenderPassEncoderSetIndexBuffer (pass, b.Mesh.IndexBuffer, WGPUIndexFormat_Uint32, 0uL, b.Mesh.IndexBytes)
                         wgpuRenderPassEncoderDrawIndexed (pass, b.Mesh.IndexCount, uint32 b.Count, 0u, 0, 0u)
 
                 let discSpan = scene.DiscBatches.Span
@@ -2150,7 +2177,7 @@ type WgpuContext
     /// Picks at pixel `(px, py)` against the topmost `ScenePass` in `passes` whose viewport contains `(px, py)`.
     /// </summary>
     member this.PickPasses(px: int, py: int, passes: ReadOnlySpan<ScenePass>) : PickHit voption =
-        if disposed then
+        if owner.IsDisposed then
             raise (ObjectDisposedException (nameof WgpuContext))
 
         if
@@ -2201,8 +2228,8 @@ type WgpuContext
 
     /// <summary>Releases all native WebGPU pipelines, buffers, textures, queue, device, adapter, and instance handles.</summary>
     member _.Dispose() =
-        if not disposed then
-            disposed <- true
+        if not owner.IsDisposed then
+            owner.IsDisposed <- true
             destroyTargets ()
 
             if pickReadbackBuffer <> 0n then

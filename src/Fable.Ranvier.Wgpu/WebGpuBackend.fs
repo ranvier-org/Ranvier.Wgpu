@@ -497,11 +497,27 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
                     return gpu, adapter, device
         }
 
+    type private MeshBindings =
+        {
+            mutable Vertex: IBackendBuffer
+            mutable Index: IBackendBuffer
+        }
+
+    let private bindMesh (pass: RenderPass) bindings (mesh: IMeshDraw) =
+        if not (obj.ReferenceEquals (bindings.Vertex, mesh.VertexBuffer)) then
+            bindings.Vertex <- mesh.VertexBuffer
+            pass.setVertexBuffer (0, unbox mesh.VertexBuffer, 0, mesh.VertexBytes)
+
+        if not (obj.ReferenceEquals (bindings.Index, mesh.IndexBuffer)) then
+            bindings.Index <- mesh.IndexBuffer
+            pass.setIndexBuffer (unbox mesh.IndexBuffer, "uint32", 0, mesh.IndexBytes)
+
     /// <summary>
     /// Draws the batches of one blend mode and backdrop-ordering slot. Returns the pipeline left set on the pass,
     /// so the caller sets a pipeline only when it changes.
     /// </summary>
     let private drawBatches<'Batch when 'Batch :> IInstanceDraw>
+        (bindings: MeshBindings)
         (pass: RenderPass)
         (batches: ReadOnlySpan<'Batch>)
         (alphaBlend: bool)
@@ -515,26 +531,25 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
 
         for i = 0 to batches.Length - 1 do
             let batch = batches[i] :> IInstanceDraw
-            let count = batch.Count
-            let mesh = batch.Mesh
-            let indexCount = mesh.IndexCount
 
             if
                 batch.AlphaBlend = alphaBlend
                 && (not alphaBlend
                     || batch.DrawBeforeLines = wantBeforeLines)
-                && count > 0
-                && indexCount > 0
+                && batch.Count > 0
+                && batch.Mesh.IndexCount > 0
             then
+                let mesh = batch.Mesh
+                let indexCount = mesh.IndexCount
+                let count = batch.Count
                 let pipeline = if batch.DoubleSided then doublePipeline else cullPipeline
 
                 if not (obj.ReferenceEquals (pipeline, last)) then
                     pass.setPipeline pipeline
                     last <- pipeline
 
-                pass.setVertexBuffer (0, unbox mesh.VertexBuffer, 0, mesh.VertexBytes)
+                bindMesh pass bindings mesh
                 pass.setVertexBuffer (1, unbox batch.InstanceBuffer, 0, batch.ActiveBytes)
-                pass.setIndexBuffer (unbox mesh.IndexBuffer, "uint32", 0, mesh.IndexBytes)
                 pass.drawIndexed (indexCount, count)
                 counters.DrawCalls <- counters.DrawCalls + 1
                 counters.Instances <- counters.Instances + count
@@ -554,6 +569,7 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
             initialWidth: int,
             initialHeight: int
         ) =
+        let bindings = { Vertex = null; Index = null }
         let queue = device.queue
         let mutable width = initialWidth
         let mutable height = initialHeight
@@ -677,11 +693,11 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
 
             member _.WriteBuffer(buffer, data, byteLength) =
                 if byteLength > 0 then
-                    queue.writeBuffer (unbox buffer, 0, data, 0, byteLength)
+                    queue.writeBuffer (unbox buffer, 0, data, 0, byteLength / 4)
 
-            member _.WriteBufferAt(buffer, dstByteOffset, data, byteLength) =
+            member _.WriteBufferAt(buffer, dstByteOffset, data, srcByteOffset, byteLength) =
                 if byteLength > 0 then
-                    queue.writeBuffer (unbox buffer, dstByteOffset, data, 0, byteLength)
+                    queue.writeBuffer (unbox buffer, dstByteOffset, data, srcByteOffset / 4, byteLength / 4)
 
             member _.WriteIndices(buffer, indices) =
                 if indices.Length > 0 then
@@ -730,6 +746,8 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
                     pass.setViewport (float vp.X, float vp.Y, float vp.Width, float vp.Height, 0.0, 1.0)
                     pass.setScissorRect (vp.X, vp.Y, vp.Width, vp.Height)
 
+                    bindings.Vertex <- null
+                    bindings.Index <- null
                     let mutable last: RenderPipeline = null
 
                     if subClear.IsSome then
@@ -747,10 +765,10 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
                     let discPipeline = resources.Disc
 
                     // 1. Opaque meshes
-                    last <- drawBatches pass batchSpan false false resources.OpaqueCull resources.OpaqueDouble last counters
+                    last <- drawBatches bindings pass batchSpan false false resources.OpaqueCull resources.OpaqueDouble last counters
 
                     // 2. AlphaBlend backdrop batches drawn before hairlines
-                    last <- drawBatches pass batchSpan true true resources.BlendCull resources.BlendDouble last counters
+                    last <- drawBatches bindings pass batchSpan true true resources.BlendCull resources.BlendDouble last counters
 
                     // 3. 3D hairlines
                     for i = 0 to lineSpan.Length - 1 do
@@ -762,12 +780,13 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
                                 pass.setPipeline linePipeline
                                 last <- linePipeline
 
+                            bindings.Vertex <- line.VertexBuffer
                             pass.setVertexBuffer (0, unbox line.VertexBuffer, 0, line.ActiveBytes)
                             pass.draw (vertexCount, 1)
                             counters.DrawCalls <- counters.DrawCalls + 1
 
                     // 4. Standard AlphaBlend batches drawn after hairlines
-                    last <- drawBatches pass batchSpan true false resources.BlendCull resources.BlendDouble last counters
+                    last <- drawBatches bindings pass batchSpan true false resources.BlendCull resources.BlendDouble last counters
 
                     // 5. Camera-facing SDF discs
                     for i = 0 to discSpan.Length - 1 do
@@ -795,6 +814,8 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
                 pass.setScissorRect (px, py, 1, 1)
                 pass.setBindGroup (0, resources.BindGroup)
 
+                bindings.Vertex <- null
+                bindings.Index <- null
                 let mutable last: RenderPipeline = null
                 let batchSpan = batches.Span
 
@@ -815,9 +836,8 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
                             pass.setPipeline pipeline
                             last <- pipeline
 
-                        pass.setVertexBuffer (0, unbox mesh.VertexBuffer, 0, mesh.VertexBytes)
+                        bindMesh pass bindings mesh
                         pass.setVertexBuffer (1, unbox batch.InstanceBuffer, 0, batch.ActiveBytes)
-                        pass.setIndexBuffer (unbox mesh.IndexBuffer, "uint32", 0, mesh.IndexBytes)
                         pass.drawIndexed (indexCount, count)
 
                 let discSpan = discs.Span
@@ -899,12 +919,13 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
 
                 let columns = width
                 let rows = height
-                let stride = (columns * 4 + 255) &&& ~~~255
+                let stride = BufferSize.narrow ((int64 columns * 4L + 255L) &&& ~~~255L)
+                let bytes = BufferSize.bytes stride rows
 
                 let staging =
                     device.createBuffer
                         {|
-                            size = stride * rows
+                            size = bytes
                             usage = ReadbackUsage
                         |}
 
@@ -928,10 +949,9 @@ fn fs_clear(in: ClearVsOut) -> @location(0) vec4<f32> {
 
                 jsAsync {
                     try
-                        do! staging.mapAsync (MapModeRead, 0, stride * rows)
+                        do! staging.mapAsync (MapModeRead, 0, bytes)
 
-                        let mapped =
-                            JS.Constructors.Uint8Array.Create (staging.getMappedRange (0, stride * rows))
+                        let mapped = JS.Constructors.Uint8Array.Create (staging.getMappedRange (0, bytes))
 
                         return Readback.copyPixels mapped stride columns rows (format = TextureFormat.Bgra8Unorm)
                     finally

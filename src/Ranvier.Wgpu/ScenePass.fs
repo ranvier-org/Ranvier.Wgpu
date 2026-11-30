@@ -19,6 +19,20 @@ type ScenePass =
         DiscBatches: ReadOnlyMemory<DiscBatch>
     }
 
+    member internal this.Validate(owner: ContextOwner) =
+        let batches = this.Batches.Span
+        let lines = this.LineBatches.Span
+        let discs = this.DiscBatches.Span
+
+        for i = 0 to batches.Length - 1 do
+            batches[i].Validate(owner)
+
+        for i = 0 to lines.Length - 1 do
+            lines[i].Validate(owner)
+
+        for i = 0 to discs.Length - 1 do
+            discs[i].Validate(owner)
+
     override _.ToString() =
         "ScenePass"
 
