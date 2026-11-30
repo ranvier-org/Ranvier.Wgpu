@@ -1,5 +1,5 @@
 ---
-last_commit_released: 1fdf236a3402b4591868336156123d51248a24c5
+last_commit_released: 55bd25ea2d7f9b38c4f3c9673072820169076857
 depends_on:
   - ../Ranvier.Wgpu/
 updaters:
@@ -14,6 +14,14 @@ updaters:
 # Changelog
 
 This changelog is generated from conventional commits by [EasyBuild.ShipIt](https://github.com/easybuild-org/EasyBuild.ShipIt).
+
+## 0.4.1 - 2026-11-30
+
+### 🐞 Bug Fixes
+
+* *(deps)* Upgrade Ranvier.View to 0.9.0 and WebCore.Sdl to 0.2.8 (#31) ([55bd25e](https://github.com/ranvier-org/Ranvier.Wgpu/commit/55bd25ea2d7f9b38c4f3c9673072820169076857))
+
+<strong><small>[View changes on Github](https://github.com/ranvier-org/Ranvier.Wgpu/compare/1fdf236a3402b4591868336156123d51248a24c5..55bd25ea2d7f9b38c4f3c9673072820169076857)</small></strong>
 
 ## 0.4.0 - 2026-11-30
 
