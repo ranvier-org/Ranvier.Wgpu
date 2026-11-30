@@ -15,8 +15,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Ranvier.View" Version="0.8.0" />
-    <PackageReference Include="Ranvier.View.WebCore.Sdl" Version="0.2.7" />
+    <PackageReference Include="Ranvier.View" Version="0.9.0" />
+    <PackageReference Include="Ranvier.View.WebCore.Sdl" Version="0.2.8" />
     <PackageReference Include="Ranvier.D5" Version="0.5.1" />
     <PackageReference Include="Ranvier.D5.Charts" Version="0.5.1" />
     <PackageReference Include="Ranvier.D5.View" Version="0.5.1" />
