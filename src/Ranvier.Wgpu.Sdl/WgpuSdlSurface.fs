@@ -238,6 +238,7 @@ module private Win32Dx12Bridge =
         let mutable getBufFn = comMethod<SwapChainGetBuffer> initialSwapChain3 9
         let cachedBackBuffers = Array.zeroCreate<nativeint> 4
         let allocFenceValues = Array.zeroCreate<uint64> copyAllocs.Length
+        let heldBackBuffers = Array.zeroCreate<nativeint> copyAllocs.Length
         let mutable allocSlot = 0
         let mutable cachedNtHandle = initialNtHandle
         let mutable sharedD3D12Res = initialSharedRes
@@ -260,20 +261,33 @@ module private Win32Dx12Bridge =
         let setEventFn = comMethod<FenceSetEventOnCompletion> copyFence 9
 
         let clearCachedBackBuffers () =
+            for i = 0 to heldBackBuffers.Length - 1 do
+                releaseCom &heldBackBuffers[i]
+
             for i = 0 to cachedBackBuffers.Length - 1 do
                 if cachedBackBuffers[i] <> 0n then
                     Marshal.Release cachedBackBuffers[i] |> ignore
                     cachedBackBuffers[i] <- 0n
 
-        let waitFenceCpu (targetVal: uint64) =
-            if
-                targetVal > 0uL
-                && completedValFn.Invoke copyFence < targetVal
-            then
-                if setEventFn.Invoke (copyFence, targetVal, fenceEvent) < 0 then
+        let fenceCompleted target =
+            let completed = completedValFn.Invoke copyFence
+
+            if completed = UInt64.MaxValue then
+                invalidOp "DX12 device removed during fence wait."
+
+            completed >= target
+
+        let waitFenceCpu target =
+            if target > 0uL && not (fenceCompleted target) then
+                if setEventFn.Invoke (copyFence, target, fenceEvent) < 0 then
                     invalidOp "ID3D12Fence::SetEventOnCompletion failed"
 
-                WaitForSingleObject (fenceEvent, 5000u) |> ignore
+                match WaitForSingleObject (fenceEvent, 5000u) with
+                | 0u when fenceCompleted target -> ()
+                | 0u -> invalidOp "DX12 fence event fired before copy completion."
+                | 258u -> raise (TimeoutException "DX12 copy fence timed out.")
+                | 0xFFFFFFFFu -> raise (System.ComponentModel.Win32Exception (Marshal.GetLastWin32Error ()))
+                | code -> invalidOp $"Unexpected DX12 fence wait result {code}."
 
         let refreshSwapChain3 () =
             clearCachedBackBuffers ()
@@ -304,7 +318,7 @@ module private Win32Dx12Bridge =
                 && idx < cachedBackBuffers.Length
                 && cachedBackBuffers[idx] <> 0n
             then
-                cachedBackBuffers[idx], false
+                struct (cachedBackBuffers[idx], false)
             else
                 let mutable resId = iidD3D12Resource
                 let mutable backBufRes = 0n
@@ -315,9 +329,9 @@ module private Win32Dx12Bridge =
 
                 if idx >= 0 && idx < cachedBackBuffers.Length then
                     cachedBackBuffers[idx] <- backBufRes
-                    backBufRes, false
+                    struct (backBufRes, false)
                 else
-                    backBufRes, true
+                    struct (backBufRes, true)
 
         let ensureConfigured (w: int) (h: int) =
             let tw = max 1 w
@@ -371,6 +385,7 @@ module private Win32Dx12Bridge =
                     wgpuTextureRelease surfTex.Texture
 
                 waitFenceCpu fenceValue
+                clearCachedBackBuffers ()
                 let mutable cfg = WGPUSurfaceConfiguration ()
                 cfg.Device <- context.DeviceHandle
                 cfg.Format <- WGPUTextureFormat_RGBA8Unorm
@@ -398,46 +413,44 @@ module private Win32Dx12Bridge =
 
         let copyAndCommitBackBuffer (backIdx: uint32) =
             // Hardware DMA copy from DX12 swapchain backbuffer[backIdx] -> NT-shared D3D11/D3D12 staging texture.
-            let backBufRes, mustReleaseBackBuf = acquireBackBuffer backIdx
             let slot = allocSlot
             allocSlot <- (allocSlot + 1) % copyAllocs.Length
 
-            try
-                // Only wait if this allocator slot from 2 frames ago is somehow still in flight.
-                waitFenceCpu allocFenceValues[slot]
+            waitFenceCpu allocFenceValues[slot]
+            releaseCom &heldBackBuffers[slot]
+            let struct (backBufRes, mustReleaseBackBuf) = acquireBackBuffer backIdx
 
-                if resetAllocFns[slot].Invoke copyAllocs[slot] < 0 then
-                    invalidOp "ID3D12CommandAllocator::Reset failed"
+            if mustReleaseBackBuf then
+                heldBackBuffers[slot] <- backBufRes
 
-                if resetListFn.Invoke (copyList, copyAllocs[slot], 0n) < 0 then
-                    invalidOp "ID3D12GraphicsCommandList::Reset failed"
+            if resetAllocFns[slot].Invoke copyAllocs[slot] < 0 then
+                invalidOp "ID3D12CommandAllocator::Reset failed"
 
-                copyResFn.Invoke (copyList, sharedD3D12Res, backBufRes)
+            if resetListFn.Invoke (copyList, copyAllocs[slot], 0n) < 0 then
+                invalidOp "ID3D12GraphicsCommandList::Reset failed"
 
-                if closeListFn.Invoke copyList < 0 then
-                    invalidOp "ID3D12GraphicsCommandList::Close failed"
+            copyResFn.Invoke (copyList, sharedD3D12Res, backBufRes)
 
-                let mutable listPtr = copyList
-                execListsFn.Invoke (copyQueue, 1u, &listPtr)
+            if closeListFn.Invoke copyList < 0 then
+                invalidOp "ID3D12GraphicsCommandList::Close failed"
 
-                fenceValue <- fenceValue + 1uL
-                let targetVal = fenceValue
+            let mutable listPtr = copyList
+            execListsFn.Invoke (copyQueue, 1u, &listPtr)
 
-                if signalQueueFn.Invoke (copyQueue, copyFence, targetVal) < 0 then
-                    invalidOp "ID3D12CommandQueue::Signal failed"
+            fenceValue <- fenceValue + 1uL
+            let targetVal = fenceValue
 
-                allocFenceValues[slot] <- targetVal
+            allocFenceValues[slot] <- targetVal
 
-                if d3d11SharedFence <> 0n then
-                    // Zero-CPU-stall GPU-timeline handoff: ID3D11DeviceContext4::Wait + CopyResource + Flush.
-                    d3dSurface.CommitSharedStagingAfterFence (d3d11SharedFence, targetVal)
-                else
-                    waitFenceCpu targetVal
-                    d3dSurface.CommitSharedStaging ()
-            finally
-                if mustReleaseBackBuf then
-                    let mutable tmp = backBufRes
-                    releaseCom &tmp
+            if signalQueueFn.Invoke (copyQueue, copyFence, targetVal) < 0 then
+                invalidOp "ID3D12CommandQueue::Signal failed"
+
+            if d3d11SharedFence <> 0n then
+                // Zero-CPU-stall GPU-timeline handoff: ID3D11DeviceContext4::Wait + CopyResource + Flush.
+                d3dSurface.CommitSharedStagingAfterFence (d3d11SharedFence, targetVal)
+            else
+                waitFenceCpu targetVal
+                d3dSurface.CommitSharedStaging ()
 
         static member TryCreate
             (context: WgpuContext, d3dSurface: D3D11GpuSurface, initialWidth: int, initialHeight: int)
@@ -776,8 +789,8 @@ module private Win32Dx12Bridge =
 
         member _.Dispose() =
             if not disposed then
-                disposed <- true
                 waitFenceCpu fenceValue
+                disposed <- true
                 clearCachedBackBuffers ()
                 releaseCom &sharedD3D12Res
 
@@ -1036,8 +1049,8 @@ module private MacMetalBridge =
             let _ = wgpuDevicePoll (context.DeviceHandle, WGPU_TRUE, 0n)
 
             let srcMtlTex = wgpuTextureGetNativeMetalTexture context.ResolveTextureHandle
-            let slot = ringIndex % ioSurfaces.Length
-            ringIndex <- ringIndex + 1
+            let slot = ringIndex
+            ringIndex <- (ringIndex + 1) % ioSurfaces.Length
             let dstMtlTex = mtlTextures[slot]
             let dstIOSurf = ioSurfaces[slot]
 
@@ -1283,6 +1296,9 @@ type WgpuSdlSurface
         if isNull (box context) then
             nullArg (nameof context)
 
+        if context.IsDisposed then
+            raise (ObjectDisposedException (nameof WgpuContext))
+
         let gpuSurface =
             match preventSelection with
             | Some flag -> window.BindGpuSurface (element, preventSelection = flag)
@@ -1410,8 +1426,6 @@ type WgpuSdlSurface
     /// <summary>Unbinds the GPU surface from the DOM element and releases bridge GPU resources without disposing `Context`.</summary>
     member _.Dispose() =
         if not disposed then
-            disposed <- true
-
             dx12Bridge
             |> ValueOption.iter (fun b -> b.Dispose ())
 
@@ -1419,6 +1433,7 @@ type WgpuSdlSurface
             |> ValueOption.iter (fun b -> b.Dispose ())
 
             gpuSurface.Dispose ()
+            disposed <- true
 
     interface IDisposable with
         member this.Dispose() =

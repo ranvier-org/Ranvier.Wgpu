@@ -428,17 +428,17 @@ module internal WebGl2Backend =
 
         for i = 0 to batches.Length - 1 do
             let batch = batches[i] :> IInstanceDraw
-            let count = batch.Count
-            let mesh = batch.Mesh
-            let indexCount = mesh.IndexCount
 
             if
                 batch.AlphaBlend = alphaBlend
                 && (not alphaBlend
                     || batch.DrawBeforeLines = wantBeforeLines)
-                && count > 0
-                && indexCount > 0
+                && batch.Count > 0
+                && batch.Mesh.IndexCount > 0
             then
+                let mesh = batch.Mesh
+                let indexCount = mesh.IndexCount
+                let count = batch.Count
                 let pipeline = if batch.DoubleSided then doublePipeline else cullPipeline
 
                 if not (obj.ReferenceEquals (pipeline, last)) then
@@ -482,9 +482,6 @@ module internal WebGl2Backend =
         let mutable disposed = false
         // Every buffer made through the seam and not yet destroyed: `Dispose` deletes what the caller left.
         let live = ResizeArray<GlBuffer>()
-        // A byte view of the staging buffer last written from, kept while the caller keeps that buffer.
-        let mutable stagingData = Unchecked.defaultof<JS.ArrayBuffer>
-        let mutable stagingBytes = Unchecked.defaultof<JS.Uint8Array>
 
         let uniformBuffer (bytes: int) (binding: int) : Buffer =
             let buffer = gl.createBuffer ()
@@ -579,19 +576,15 @@ module internal WebGl2Backend =
             buffer.VertexArrayMesh <- null
             buffer.VertexArrayIndices <- null
 
-        let writeBufferAt (buffer: IBackendBuffer) (dstByteOffset: int) (data: JS.ArrayBuffer) (byteLength: int) =
+        let writeBufferAt (buffer: IBackendBuffer) (dstByteOffset: int) (data: JS.Uint32Array) (srcByteOffset: int) (byteLength: int) =
             if byteLength > 0 then
                 let glBuf = unbox<GlBuffer> buffer
-
-                if not (obj.ReferenceEquals (data, stagingData)) then
-                    stagingData <- data
-                    stagingBytes <- JS.Constructors.Uint8Array.Create data
 
                 if glBuf.Target = Gl.ElementArrayBuffer then
                     gl.bindVertexArray null
 
                 gl.bindBuffer (glBuf.Target, glBuf.Buffer)
-                gl.bufferSubData (glBuf.Target, dstByteOffset, stagingBytes, 0, byteLength)
+                gl.bufferSubData (glBuf.Target, dstByteOffset, data, srcByteOffset / 4, byteLength / 4)
 
         /// <summary>
         /// Sets the state that no pass changes, allocates the targets, and checks that the canvas takes a
@@ -634,10 +627,10 @@ module internal WebGl2Backend =
                 createBuffer Gl.ElementArrayBuffer byteLength Gl.StaticDraw
 
             member _.WriteBuffer(buffer, data, byteLength) =
-                writeBufferAt buffer 0 data byteLength
+                writeBufferAt buffer 0 data 0 byteLength
 
-            member _.WriteBufferAt(buffer, dstByteOffset, data, byteLength) =
-                writeBufferAt buffer dstByteOffset data byteLength
+            member _.WriteBufferAt(buffer, dstByteOffset, data, srcByteOffset, byteLength) =
+                writeBufferAt buffer dstByteOffset data srcByteOffset byteLength
 
             member _.WriteIndices(buffer, indices) =
                 if indices.Length > 0 then
@@ -859,7 +852,10 @@ module internal WebGl2Backend =
 
             member _.ReadPixelsAsync() =
                 gl.bindFramebuffer (Gl.ReadFramebuffer, resolveFramebuffer)
-                let rows = JS.Constructors.Uint8Array.Create (width * height * 4)
+
+                let rows =
+                    JS.Constructors.Uint8Array.Create (BufferSize.bytes (BufferSize.bytes width 4) height)
+
                 gl.readPixels (0, 0, width, height, Gl.Rgba, Gl.UnsignedByte, rows)
                 let pixels = Readback.copyPixels rows (width * 4) width height false
                 jsAsync { return pixels }

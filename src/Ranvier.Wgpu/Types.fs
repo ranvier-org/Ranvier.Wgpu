@@ -5,6 +5,28 @@ open System.Globalization
 open System.Numerics
 open System.Runtime.InteropServices
 
+[<Sealed>]
+type internal ContextOwner() =
+    member val IsDisposed = false with get, set
+
+    member this.CheckLive() =
+        if this.IsDisposed then
+            raise (ObjectDisposedException "WgpuContext")
+
+    member this.CheckOwner(expected: ContextOwner) =
+        if not (obj.ReferenceEquals (this, expected)) then
+            invalidArg "resource" "Resource belongs to a different WgpuContext."
+
+module internal BufferSize =
+    let narrow (value: int64) =
+        if value < 0L || value > int64 Int32.MaxValue then
+            invalidArg "size" "Buffer size exceeds the supported range."
+
+        int value
+
+    let bytes count stride =
+        narrow (int64 count * int64 stride)
+
 /// <summary>Linear or sRGB RGBA float32 color value.</summary>
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type RgbaColor =
@@ -358,18 +380,21 @@ module MeshData =
                 | :? (MeshData array) as arr -> arr
                 | _ -> Seq.toArray meshes
 
-            let mutable totalVerts = 0
-            let mutable totalInds = 0
+            let mutable totalVerts = 0L
+            let mutable totalInds = 0L
 
             for i = 0 to items.Length - 1 do
                 let m = items[i]
 
                 if not (isNull (box m)) then
                     if not (isNull m.Vertices) then
-                        totalVerts <- totalVerts + m.Vertices.Length
+                        totalVerts <- totalVerts + int64 m.Vertices.Length
 
                     if not (isNull m.Indices) then
-                        totalInds <- totalInds + m.Indices.Length
+                        totalInds <- totalInds + int64 m.Indices.Length
+
+            let totalVerts = BufferSize.narrow totalVerts
+            let totalInds = BufferSize.narrow totalInds
 
             if totalVerts = 0 && totalInds = 0 then
                 empty
@@ -479,13 +504,16 @@ module SectionPlane =
             Offset = 0.0f
         }
 
-    /// <summary>Creates an active clipping plane with normalized `normal` and signed `offset`.</summary>
+    /// <summary>Creates a clipping plane with normalized `normal` and signed `offset`. A zero normal disables clipping.</summary>
     let create (normal: Vector3) (offset: float32) =
-        {
-            Enabled = true
-            Normal = Vector3.Normalize (normal)
-            Offset = offset
-        }
+        if normal.LengthSquared () = 0f then
+            disabled
+        else
+            {
+                Enabled = true
+                Normal = Vector3.Normalize normal
+                Offset = offset
+            }
 
 /// <summary>Hemisphere + key/rim directional lighting rig and section-plane contour highlight parameters.</summary>
 /// <remarks>
@@ -613,11 +641,23 @@ module Camera3D =
 
     /// <summary>Right-handed look-at view matrix using row-vector `System.Numerics` convention.</summary>
     let viewMatrix (cam: Camera3D) : Matrix4x4 =
-        let zAxis = Vector3.Normalize (cam.Position - cam.Target)
+        let direction = cam.Position - cam.Target
+
+        let zAxis =
+            if direction.LengthSquared () = 0f then
+                Vector3.UnitZ
+            else
+                Vector3.Normalize direction
 
         let upRef =
-            if MathF.Abs (Vector3.Dot (zAxis, Vector3.Normalize (cam.Up))) > 0.995f then
-                Vector3.UnitZ
+            if
+                cam.Up.LengthSquared () = 0f
+                || MathF.Abs (Vector3.Dot (zAxis, Vector3.Normalize (cam.Up))) > 0.995f
+            then
+                if MathF.Abs zAxis.Z < 0.9f then
+                    Vector3.UnitZ
+                else
+                    Vector3.UnitY
             else
                 Vector3.Normalize (cam.Up)
 
@@ -745,8 +785,8 @@ type ViewportRect =
     member this.Contains(px: int, py: int) =
         px >= this.X
         && py >= this.Y
-        && px < this.X + this.Width
-        && py < this.Y + this.Height
+        && int64 px < int64 this.X + int64 this.Width
+        && int64 py < int64 this.Y + int64 this.Height
 
     override _.ToString() =
         "ViewportRect"
@@ -754,6 +794,23 @@ type ViewportRect =
 /// <summary>Constructors for <see cref="T:Ranvier.Wgpu.ViewportRect"/>.</summary>
 [<RequireQualifiedAccess>]
 module ViewportRect =
+    let internal clip width height (vp: ViewportRect) =
+        let left = max 0L (int64 vp.X)
+        let top = max 0L (int64 vp.Y)
+        let right = min (int64 width) (int64 vp.X + int64 vp.Width)
+        let bottom = min (int64 height) (int64 vp.Y + int64 vp.Height)
+
+        if right <= left || bottom <= top then
+            ValueNone
+        else
+            ValueSome
+                {
+                    X = int left
+                    Y = int top
+                    Width = int (right - left)
+                    Height = int (bottom - top)
+                }
+
     /// <summary>Creates a validated positive-dimension `ViewportRect` (`X >= 0`, `Y >= 0`, `Width >= 1`, `Height >= 1`).</summary>
     let create (x: int) (y: int) (width: int) (height: int) : ViewportRect =
         if x < 0 then

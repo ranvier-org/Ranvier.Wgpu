@@ -174,6 +174,7 @@ test("ViewportRect.create validates dimensions and Contains checks half-open bou
   assert.equal(r.negYThrows, true);
   assert.equal(r.zeroWThrows, true);
   assert.equal(r.zeroHThrows, true);
+  assert.equal(r.wideContains, true);
   assert.equal(r.leftOrigin, true);
   assert.equal(r.leftMaxInside, true);
   assert.equal(r.leftRightEdge, false);

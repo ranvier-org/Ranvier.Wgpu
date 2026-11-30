@@ -50,8 +50,8 @@ module private MeshValidation =
             nullArg "mesh.Indices"
 
 [<Sealed>]
-type private DynamicBatchBuffer<'T when 'T: unmanaged>(device: nativeint, queue: nativeint, minCapacity: int, minActiveCount: int, ownerName: string)
-    =
+type private DynamicBatchBuffer<'T when 'T: unmanaged>
+    (owner: ContextOwner, device: nativeint, queue: nativeint, minCapacity: int, minActiveCount: int, ownerName: string) =
     let mutable disposed = false
     let mutable capacity = 0
     let mutable count = 0
@@ -93,6 +93,8 @@ type private DynamicBatchBuffer<'T when 'T: unmanaged>(device: nativeint, queue:
     member _.ActiveBytes = uint64 (max minActiveCount count) * uint64 stride
 
     member _.EnsureAlive() =
+        owner.CheckLive ()
+
         if disposed then
             raise (ObjectDisposedException ownerName)
 
@@ -174,7 +176,7 @@ type private DynamicBatchBuffer<'T when 'T: unmanaged>(device: nativeint, queue:
 
 /// <summary>GPU-resident indexed triangle mesh uploaded to a <see cref="T:Ranvier.Wgpu.WgpuContext"/>.</summary>
 [<Sealed>]
-type MeshHandle internal (device: nativeint, queue: nativeint, mesh: MeshData) =
+type MeshHandle internal (owner: ContextOwner, device: nativeint, queue: nativeint, mesh: MeshData) =
     do MeshValidation.validate mesh
 
     let mutable disposed = false
@@ -209,6 +211,8 @@ type MeshHandle internal (device: nativeint, queue: nativeint, mesh: MeshData) =
         buf
 
     let ensureAlive () =
+        owner.CheckLive ()
+
         if disposed then
             raise (ObjectDisposedException (nameof MeshHandle))
 
@@ -239,6 +243,10 @@ type MeshHandle internal (device: nativeint, queue: nativeint, mesh: MeshData) =
             BufferHelpers.releaseBuffer indexBuffer
             indexBuffer <- buf
             indexCapacity <- newCap
+
+    member internal _.Validate(expected: ContextOwner) =
+        owner.CheckOwner (expected)
+        ensureAlive ()
 
     /// <summary>Total vertex count in the mesh vertex buffer.</summary>
     member _.VertexCount = vertexCount
@@ -338,8 +346,16 @@ type MeshHandle internal (device: nativeint, queue: nativeint, mesh: MeshData) =
 /// Supports updating `Instance3D` transforms dynamically without recreating mesh geometry.
 /// </summary>
 [<Sealed>]
-type InstanceBatch internal (device: nativeint, queue: nativeint, mesh: MeshHandle, blendMode: BlendMode, doubleSided: bool, drawBeforeLines: bool) =
-    let buf = DynamicBatchBuffer<Instance3D>(device, queue, 16, 1, nameof InstanceBatch)
+type InstanceBatch
+    internal
+    (owner: ContextOwner, device: nativeint, queue: nativeint, mesh: MeshHandle, blendMode: BlendMode, doubleSided: bool, drawBeforeLines: bool) =
+    let buf =
+        DynamicBatchBuffer<Instance3D>(owner, device, queue, 16, 1, nameof InstanceBatch)
+
+    member internal _.Validate(expected: ContextOwner) =
+        owner.CheckOwner (expected)
+        buf.EnsureAlive ()
+        mesh.Validate (expected)
 
     /// <summary>Mesh geometry instanced by this batch.</summary>
     member _.Mesh = mesh
@@ -397,8 +413,13 @@ type InstanceBatch internal (device: nativeint, queue: nativeint, mesh: MeshHand
 /// Consecutive vertex pairs `(2k, 2k+1)` form independent 3D line segments.
 /// </summary>
 [<Sealed>]
-type LineBatch internal (device: nativeint, queue: nativeint) =
-    let buf = DynamicBatchBuffer<LineVertex3D>(device, queue, 64, 2, nameof LineBatch)
+type LineBatch internal (owner: ContextOwner, device: nativeint, queue: nativeint) =
+    let buf =
+        DynamicBatchBuffer<LineVertex3D>(owner, device, queue, 64, 2, nameof LineBatch)
+
+    member internal _.Validate(expected: ContextOwner) =
+        owner.CheckOwner (expected)
+        buf.EnsureAlive ()
 
     /// <summary>Active endpoint vertex count (always rounded down to an even number).</summary>
     member _.VertexCount = buf.Count
@@ -462,8 +483,13 @@ type LineBatch internal (device: nativeint, queue: nativeint) =
 /// Supports both anti-aliased visual rendering and 1x1 GPU picking.
 /// </summary>
 [<Sealed>]
-type DiscBatch internal (device: nativeint, queue: nativeint) =
-    let buf = DynamicBatchBuffer<DiscInstance3D>(device, queue, 32, 1, nameof DiscBatch)
+type DiscBatch internal (owner: ContextOwner, device: nativeint, queue: nativeint) =
+    let buf =
+        DynamicBatchBuffer<DiscInstance3D>(owner, device, queue, 32, 1, nameof DiscBatch)
+
+    member internal _.Validate(expected: ContextOwner) =
+        owner.CheckOwner (expected)
+        buf.EnsureAlive ()
 
     /// <summary>Active billboard disc count uploaded to the GPU.</summary>
     member _.Count = buf.Count

@@ -16,7 +16,7 @@ open Fickl.Core
 /// </remarks>
 [<Sealed>]
 type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWidth: int, initialHeight: int) =
-    let mutable disposed = false
+    let owner = ContextOwner ()
     let mutable curWidth = initialWidth
     let mutable curHeight = initialHeight
     let mutable renderCalls = 0
@@ -33,40 +33,14 @@ type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWi
         }
 
     let checkLive () =
-        if disposed then
-            raise (ObjectDisposedException (nameof WgpuContext))
+        owner.CheckLive ()
 
-    let resolveViewport (ctxW: int) (ctxH: int) (vpOpt: ViewportRect voption) : ViewportRect voption =
-        if ctxW <= 0 || ctxH <= 0 then
-            ValueNone
-        else
-            match vpOpt with
-            | ValueNone ->
-                ValueSome
-                    {
-                        X = 0
-                        Y = 0
-                        Width = ctxW
-                        Height = ctxH
-                    }
-            | ValueSome vp ->
-                let x0 = max 0 vp.X
-                let y0 = max 0 vp.Y
-                let x1 = int (min (int64 ctxW) (int64 vp.X + int64 vp.Width))
-                let y1 = int (min (int64 ctxH) (int64 vp.Y + int64 vp.Height))
-                let w = x1 - x0
-                let h = y1 - y0
+    let mutable fullViewport = ValueSome (ViewportRect.create 0 0 curWidth curHeight)
 
-                if w <= 0 || h <= 0 then
-                    ValueNone
-                else
-                    ValueSome
-                        {
-                            X = x0
-                            Y = y0
-                            Width = w
-                            Height = h
-                        }
+    let resolveViewport vpOpt =
+        match vpOpt with
+        | ValueNone -> fullViewport
+        | ValueSome vp -> ViewportRect.clip curWidth curHeight vp
 
     let drawScenePass
         (isFirst: bool)
@@ -299,27 +273,33 @@ type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWi
     member _.FramesDelivered = framesDelivered
 
     /// <summary>True after `Dispose` has released the context's GPU resources.</summary>
-    member _.IsDisposed = disposed
+    member _.IsDisposed = owner.IsDisposed
 
     /// <summary>Resizes the canvas and the 4x-MSAA and GPU-picking targets when dimensions change.</summary>
     member _.Resize(width: int, height: int) =
+        checkLive ()
         let w = max 1 width
         let h = max 1 height
 
         if w <> curWidth || h <> curHeight then
+            backend.Resize (w, h)
             curWidth <- w
             curHeight <- h
-            backend.Resize (w, h)
+            fullViewport <- ValueSome (ViewportRect.create 0 0 w h)
 
     /// <summary>Uploads CPU `MeshData` into dynamic GPU vertex and index buffers.</summary>
     member _.UploadMesh(mesh: MeshData) : MeshHandle =
-        new MeshHandle (backend, staging, mesh)
+        checkLive ()
+        new MeshHandle (owner, backend, staging, mesh)
 
     /// <summary>Creates a dynamic hardware-instanced draw batch bound to `mesh`.</summary>
     member _.CreateBatch(mesh: MeshHandle, ?blendMode: BlendMode, ?doubleSided: bool, ?drawBeforeLines: bool) : InstanceBatch =
+        checkLive ()
+        mesh.Validate (owner)
+
         new InstanceBatch (
+            owner,
             backend,
-            staging,
             mesh,
             defaultArg blendMode BlendMode.Opaque,
             defaultArg doubleSided false,
@@ -341,11 +321,13 @@ type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWi
 
     /// <summary>Creates a dynamic 4x-MSAA 3D hairline batch.</summary>
     member _.CreateLineBatch() : LineBatch =
-        new LineBatch (backend, staging)
+        checkLive ()
+        new LineBatch (owner, backend)
 
     /// <summary>Creates a dynamic camera-facing SDF disc and verification-arc billboard batch.</summary>
     member _.CreateDiscBatch() : DiscBatch =
-        new DiscBatch (backend, staging)
+        checkLive ()
+        new DiscBatch (owner, backend)
 
     /// <summary>
     /// Writes application data into the user uniform block, starting at slot 0. A shader reads it as
@@ -396,6 +378,7 @@ type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWi
     /// <exception cref="T:System.ObjectDisposedException">The context is disposed.</exception>
     member _.Render(pass: ScenePass) : FrameMetrics =
         checkLive ()
+        pass.Validate (owner)
         renderCalls <- renderCalls + 1
         counters.DrawCalls <- 0
         counters.Instances <- 0
@@ -406,7 +389,7 @@ type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWi
             | ValueSome c -> c
             | ValueNone -> RgbaColor.darkBackdrop
 
-        let vpOpt = resolveViewport curWidth curHeight pass.Viewport
+        let vpOpt = resolveViewport pass.Viewport
         let t0 = Clock.now ()
         drawScenePass true true (ValueSome clear) ValueNone vpOpt pass
         let t1 = Clock.now ()
@@ -424,6 +407,10 @@ type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWi
     /// <exception cref="T:System.ObjectDisposedException">The context is disposed.</exception>
     member _.RenderPasses(passes: ReadOnlySpan<ScenePass>, ?clearColor: RgbaColor) : FrameMetrics =
         checkLive ()
+
+        for i = 0 to passes.Length - 1 do
+            passes[i].Validate(owner)
+
         renderCalls <- renderCalls + max 1 passes.Length
         counters.DrawCalls <- 0
         counters.Instances <- 0
@@ -454,7 +441,7 @@ type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWi
 
             for k = 0 to passes.Length - 1 do
                 let scene = passes[k]
-                let vpOpt = resolveViewport curWidth curHeight scene.Viewport
+                let vpOpt = resolveViewport scene.Viewport
                 let isFirst = (k = 0)
                 let isLast = (k = passes.Length - 1)
 
@@ -537,6 +524,8 @@ type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWi
     member _.PickAsync(px: int, py: int, scene: ScenePass) : JS.Promise<PickHit voption> =
         checkLive ()
 
+        scene.Validate (owner)
+
         let outsideViewport =
             match scene.Viewport with
             | ValueSome vp -> not (vp.Contains (px, py))
@@ -551,7 +540,7 @@ type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWi
         then
             JS.Constructors.Promise.resolve ValueNone
         else
-            match resolveViewport curWidth curHeight scene.Viewport with
+            match resolveViewport scene.Viewport with
             | ValueNone -> JS.Constructors.Promise.resolve ValueNone
             | ValueSome activeVp ->
                 let clip =
@@ -614,8 +603,8 @@ type WgpuContext private (backend: ISceneBackend, staging: PackBuffer, initialWi
     /// context that draws with the same graphics API.
     /// </summary>
     member _.Dispose() =
-        if not disposed then
-            disposed <- true
+        if not owner.IsDisposed then
+            owner.IsDisposed <- true
             backend.Dispose ()
 
     interface IDisposable with

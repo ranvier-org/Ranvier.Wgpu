@@ -82,10 +82,10 @@ type internal ISceneBackend =
     abstract CreateIndexBuffer: byteLength: int -> IBackendBuffer
 
     /// <summary>Copies the first <c>byteLength</c> bytes of <c>data</c> to the start of <c>buffer</c>.</summary>
-    abstract WriteBuffer: buffer: IBackendBuffer * data: JS.ArrayBuffer * byteLength: int -> unit
+    abstract WriteBuffer: buffer: IBackendBuffer * data: JS.Uint32Array * byteLength: int -> unit
 
-    /// <summary>Copies the first <c>byteLength</c> bytes of <c>data</c> into <c>buffer</c> starting at <c>dstByteOffset</c>.</summary>
-    abstract WriteBufferAt: buffer: IBackendBuffer * dstByteOffset: int * data: JS.ArrayBuffer * byteLength: int -> unit
+    /// <summary>Copies <c>byteLength</c> bytes from <c>srcByteOffset</c> in <c>data</c> into <c>buffer</c> starting at <c>dstByteOffset</c>.</summary>
+    abstract WriteBufferAt: buffer: IBackendBuffer * dstByteOffset: int * data: JS.Uint32Array * srcByteOffset: int * byteLength: int -> unit
 
     /// <summary>Copies all of <c>indices</c> to the start of <c>buffer</c>.</summary>
     abstract WriteIndices: buffer: IBackendBuffer * indices: uint32 array -> unit
@@ -136,7 +136,8 @@ module internal Readback =
     /// readback of the .NET package's <c>Render</c>.
     /// </summary>
     let copyPixels (source: JS.Uint8Array) (stride: int) (width: int) (height: int) (isBgra: bool) : byte array =
-        let pixels = JS.Constructors.Uint8Array.Create (width * height * 4)
+        let pixels =
+            JS.Constructors.Uint8Array.Create (BufferSize.bytes (BufferSize.bytes width 4) height)
 
         for y = 0 to height - 1 do
             let from = y * stride

@@ -1632,6 +1632,9 @@ let createSingleBatchCheck (canvas: obj) (backend: string) =
         return result
     }
 
+[<Emit("document.createElement('canvas')")>]
+let private freshCanvas () : obj = jsNative
+
 /// <summary>
 /// Verifies <c>ViewportRect</c>, <c>ScenePass.withViewport</c>, <c>RenderPasses</c>, and <c>PickPassesAsync</c>
 /// across side-by-side viewports, overlapping clear vs color-preserving passes, disc viewport scaling, and bounds.
@@ -1797,11 +1800,29 @@ let viewportRenderPassesCheck (canvas: obj) (backend: string) =
                 ctx.PickPassesAsync (0, 0, Unchecked.defaultof<ScenePass array>)
                 |> ignore)
 
+        let! other =
+            WgpuContext.CreateAsync (freshCanvas (), 8, 8, backend = backendOf backend)
+
+        let foreignThrows =
+            catchesArgumentOnly (fun () -> other.CreateBatch boxMesh |> ignore)
+            && catchesArgumentOnly (fun () -> other.Render passes[0] |> ignore)
+            && catchesArgumentOnly (fun () -> other.PickAsync (1, 1, passes[0]) |> ignore)
+
+        other.Dispose ()
+        boxMesh.Dispose ()
+
+        let staleMeshThrows =
+            catchesDisposed "MeshHandle" (fun () -> ctx.Render passes[0] |> ignore)
+            && catchesDisposed "MeshHandle" (fun () -> ctx.PickAsync (1, 1, passes[0]) |> ignore)
+
         let backendName = ctx.BackendName
         ctx.Dispose ()
 
         let disposedThrows =
-            catchesDisposed "WgpuContext" (fun () -> ctx.CreateSingleBatch boxMesh |> ignore)
+            catchesDisposed "WgpuContext" (fun () -> ctx.Resize (1, 1))
+            && catchesDisposed "WgpuContext" (fun () -> boxMesh.UpdateMesh MeshData.empty)
+            && catchesDisposed "WgpuContext" (fun () -> ctx.CreateLineBatch () |> ignore)
+            && catchesDisposed "WgpuContext" (fun () -> ctx.CreateSingleBatch boxMesh |> ignore)
             && catchesDisposed "WgpuContext" (fun () -> ctx.RenderPasses passes |> ignore)
             && catchesDisposed "WgpuContext" (fun () -> ctx.PickPassesAsync (0, 0, passes) |> ignore)
 
@@ -1837,6 +1858,8 @@ let viewportRenderPassesCheck (canvas: obj) (backend: string) =
                 emptyDraws = emptyMetrics.DrawCalls
                 emptyPixel = pixel emptyPixels 320 10 10
                 nullPassesThrows = nullPassesThrows
+                foreignThrows = foreignThrows
+                staleMeshThrows = staleMeshThrows
                 disposedThrows = disposedThrows
             |}
     }

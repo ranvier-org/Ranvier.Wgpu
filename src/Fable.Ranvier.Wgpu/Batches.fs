@@ -5,13 +5,12 @@ open Fable.Core
 
 [<Sealed>]
 type private DynamicBatchBuffer
-    (backend: ISceneBackend, staging: PackBuffer, strideBytes: int, minCapacity: int, minActiveCount: int, ownerName: string) =
+    (owner: ContextOwner, backend: ISceneBackend, strideBytes: int, minCapacity: int, minActiveCount: int, ownerName: string) =
     let mutable disposed = false
     let mutable capacity = 0
     let mutable count = 0
     let mutable buffer: IBackendBuffer = null
-    let mutable shadowBuffer: JS.ArrayBuffer = null
-    let mutable shadowU32: JS.Uint32Array = Unchecked.defaultof<JS.Uint32Array>
+    let mutable shadow = Unchecked.defaultof<PackBuffer>
 
     let zeroWords (u32: JS.Uint32Array) (startByte: int) (byteCount: int) =
         let startWord = startByte >>> 2
@@ -20,48 +19,42 @@ type private DynamicBatchBuffer
         for i = 0 to wordCount - 1 do
             u32[startWord + i] <- 0u
 
-    let copyIntoShadow (dstStartByte: int) (byteCount: int) =
-        let dstWord = dstStartByte >>> 2
-        let wordCount = byteCount >>> 2
-        let src = staging.U32
-
-        for i = 0 to wordCount - 1 do
-            shadowU32[dstWord + i] <- src[i]
-
     let ensureCapacity (needed: int) (preserveCount: int) : bool =
         let req = max minActiveCount needed
 
         if req > capacity || isNull buffer then
-            let newCap = max req (max minCapacity (capacity * 2))
-            let newBuf = backend.CreateVertexBuffer (newCap * strideBytes)
-            let newShadowBuf = JS.Constructors.ArrayBuffer.Create (newCap * strideBytes)
-            let newShadowU32 = JS.Constructors.Uint32Array.Create newShadowBuf
+            let newCap = Packing.grownCapacity strideBytes capacity (max req minCapacity)
+            let bytes = BufferSize.bytes newCap strideBytes
+            let next = Packing.create bytes
+            let newBuf = backend.CreateVertexBuffer bytes
 
-            if preserveCount > 0 && not (isNull shadowBuffer) then
+            if preserveCount > 0 && not (isNull buffer) then
                 let preserveBytes = preserveCount * strideBytes
                 let preserveWords = preserveBytes >>> 2
 
                 for i = 0 to preserveWords - 1 do
-                    newShadowU32[i] <- shadowU32[i]
+                    next.U32[i] <- shadow.U32[i]
 
-                backend.WriteBuffer (newBuf, newShadowBuf, preserveBytes)
+                backend.WriteBuffer (newBuf, next.U32, preserveBytes)
 
             if not (isNull buffer) then
                 backend.DestroyBuffer buffer
 
             buffer <- newBuf
-            shadowBuffer <- newShadowBuf
-            shadowU32 <- newShadowU32
+            shadow <- next
             capacity <- newCap
             true
         else
             false
 
+    member _.Shadow = shadow
     member _.Count = count
     member _.Buffer = buffer
     member _.ActiveBytes = max minActiveCount count * strideBytes
 
     member _.EnsureAlive() =
+        owner.CheckLive ()
+
         if disposed then
             raise (ObjectDisposedException ownerName)
 
@@ -75,14 +68,12 @@ type private DynamicBatchBuffer
         let prevCount = count
 
         if activeCount > 0 then
-            copyIntoShadow 0 writtenBytes
-
             if activeCount < prevCount then
-                zeroWords shadowU32 (activeCount * strideBytes) ((prevCount - activeCount) * strideBytes)
+                zeroWords shadow.U32 (activeCount * strideBytes) ((prevCount - activeCount) * strideBytes)
 
-            backend.WriteBuffer (buffer, staging.Buffer, writtenBytes)
-        elif prevCount > 0 && not (isNull shadowBuffer) then
-            zeroWords shadowU32 0 (min prevCount capacity * strideBytes)
+            backend.WriteBuffer (buffer, shadow.U32, writtenBytes)
+        elif prevCount > 0 && not (isNull buffer) then
+            zeroWords shadow.U32 0 (min prevCount capacity * strideBytes)
 
         count <- activeCount
 
@@ -100,12 +91,10 @@ type private DynamicBatchBuffer
             if not reallocated && not (isNull buffer) then
                 let offsetBytes = prevCount * strideBytes
                 let zeroBytes = (newCount - prevCount) * strideBytes
-                zeroWords shadowU32 offsetBytes zeroBytes
-                Packing.ensure staging zeroBytes
-                zeroWords staging.U32 0 zeroBytes
-                backend.WriteBufferAt (buffer, offsetBytes, staging.Buffer, zeroBytes)
-        elif newCount < prevCount && not (isNull shadowBuffer) then
-            zeroWords shadowU32 (newCount * strideBytes) ((prevCount - newCount) * strideBytes)
+                zeroWords shadow.U32 offsetBytes zeroBytes
+                backend.WriteBufferAt (buffer, offsetBytes, shadow.U32, offsetBytes, zeroBytes)
+        elif newCount < prevCount && not (isNull buffer) then
+            zeroWords shadow.U32 (newCount * strideBytes) ((prevCount - newCount) * strideBytes)
 
         count <- newCount
 
@@ -132,8 +121,7 @@ type private DynamicBatchBuffer
 
     member _.EndUpdateRange(startIndex: int, writtenBytes: int) =
         let offsetBytes = startIndex * strideBytes
-        copyIntoShadow offsetBytes writtenBytes
-        backend.WriteBufferAt (buffer, offsetBytes, staging.Buffer, writtenBytes)
+        backend.WriteBufferAt (buffer, offsetBytes, shadow.U32, offsetBytes, writtenBytes)
 
     member _.Dispose() =
         if not disposed then
@@ -143,8 +131,7 @@ type private DynamicBatchBuffer
                 backend.DestroyBuffer buffer
                 buffer <- null
 
-            shadowBuffer <- null
-            shadowU32 <- Unchecked.defaultof<JS.Uint32Array>
+            shadow <- Unchecked.defaultof<PackBuffer>
 
 module private MeshValidation =
     let validate (mesh: MeshData) =
@@ -159,7 +146,7 @@ module private MeshValidation =
 
 /// <summary>GPU-resident indexed triangle mesh uploaded to a <see cref="T:Ranvier.Wgpu.WgpuContext"/>.</summary>
 [<Sealed>]
-type MeshHandle internal (backend: ISceneBackend, staging: PackBuffer, mesh: MeshData) =
+type MeshHandle internal (owner: ContextOwner, backend: ISceneBackend, staging: PackBuffer, mesh: MeshData) =
     do MeshValidation.validate mesh
 
     let asUint32View (indices: uint32 array) : uint32 array =
@@ -177,16 +164,17 @@ type MeshHandle internal (backend: ISceneBackend, staging: PackBuffer, mesh: Mes
     let mutable triangleCount = mesh.Indices.Length / 3
 
     let mutable vertexBuffer =
-        let buffer = backend.CreateVertexBuffer (vertexCapacity * Packing.VertexBytes)
+        let buffer =
+            backend.CreateVertexBuffer (BufferSize.bytes vertexCapacity Packing.VertexBytes)
 
         if mesh.Vertices.Length > 0 then
             let written = Packing.vertices staging (ReadOnlySpan<Vertex3D>(mesh.Vertices))
-            backend.WriteBuffer (buffer, staging.Buffer, written)
+            backend.WriteBuffer (buffer, staging.U32, written)
 
         buffer
 
     let mutable indexBuffer =
-        let alignedBytes = max 4 (indexCapacity * 4)
+        let alignedBytes = max 4 (BufferSize.bytes indexCapacity 4)
         let buffer = backend.CreateIndexBuffer alignedBytes
 
         if mesh.Indices.Length > 0 then
@@ -195,6 +183,8 @@ type MeshHandle internal (backend: ISceneBackend, staging: PackBuffer, mesh: Mes
         buffer
 
     let ensureAlive () =
+        owner.CheckLive ()
+
         if disposed then
             raise (ObjectDisposedException (nameof MeshHandle))
 
@@ -202,8 +192,8 @@ type MeshHandle internal (backend: ISceneBackend, staging: PackBuffer, mesh: Mes
         let req = max 1 needed
 
         if req > vertexCapacity || isNull vertexBuffer then
-            let newCap = max req (max 4 (vertexCapacity * 2))
-            let buf = backend.CreateVertexBuffer (newCap * Packing.VertexBytes)
+            let newCap = Packing.grownCapacity Packing.VertexBytes vertexCapacity (max req 4)
+            let buf = backend.CreateVertexBuffer (BufferSize.bytes newCap Packing.VertexBytes)
 
             if not (isNull vertexBuffer) then
                 backend.DestroyBuffer vertexBuffer
@@ -215,14 +205,18 @@ type MeshHandle internal (backend: ISceneBackend, staging: PackBuffer, mesh: Mes
         let req = max 1 needed
 
         if req > indexCapacity || isNull indexBuffer then
-            let newCap = max req (max 4 (indexCapacity * 2))
-            let buf = backend.CreateIndexBuffer (max 4 (newCap * 4))
+            let newCap = Packing.grownCapacity 4 indexCapacity (max req 4)
+            let buf = backend.CreateIndexBuffer (max 4 (BufferSize.bytes newCap 4))
 
             if not (isNull indexBuffer) then
                 backend.DestroyBuffer indexBuffer
 
             indexBuffer <- buf
             indexCapacity <- newCap
+
+    member internal _.Validate(expected: ContextOwner) =
+        owner.CheckOwner (expected)
+        ensureAlive ()
 
     /// <summary>Total vertex count in the mesh vertex buffer.</summary>
     member _.VertexCount = vertexCount
@@ -240,7 +234,7 @@ type MeshHandle internal (backend: ISceneBackend, staging: PackBuffer, mesh: Mes
         if vertices.Length > 0 then
             ensureVertexCapacity vertices.Length
             let written = Packing.vertices staging vertices
-            backend.WriteBuffer (vertexBuffer, staging.Buffer, written)
+            backend.WriteBuffer (vertexBuffer, staging.U32, written)
 
         vertexCount <- vertices.Length
 
@@ -266,7 +260,7 @@ type MeshHandle internal (backend: ISceneBackend, staging: PackBuffer, mesh: Mes
 
         if vertices.Length > 0 then
             let written = Packing.vertices staging vertices
-            backend.WriteBufferAt (vertexBuffer, startVertex * Packing.VertexBytes, staging.Buffer, written)
+            backend.WriteBufferAt (vertexBuffer, startVertex * Packing.VertexBytes, staging.U32, 0, written)
 
     /// <summary>Updates a contiguous sub-range of vertices starting at `startVertex` from an array.</summary>
     member this.UpdateVertexRange(startVertex: int, vertices: Vertex3D array) =
@@ -280,7 +274,7 @@ type MeshHandle internal (backend: ISceneBackend, staging: PackBuffer, mesh: Mes
         if mesh.Vertices.Length > 0 then
             ensureVertexCapacity mesh.Vertices.Length
             let written = Packing.vertices staging (ReadOnlySpan<Vertex3D>(mesh.Vertices))
-            backend.WriteBuffer (vertexBuffer, staging.Buffer, written)
+            backend.WriteBuffer (vertexBuffer, staging.U32, written)
 
         if mesh.Indices.Length > 0 then
             ensureIndexCapacity mesh.Indices.Length
@@ -321,12 +315,17 @@ type MeshHandle internal (backend: ISceneBackend, staging: PackBuffer, mesh: Mes
 /// </summary>
 [<Sealed>]
 type InstanceBatch
-    internal (backend: ISceneBackend, staging: PackBuffer, mesh: MeshHandle, blendMode: BlendMode, doubleSided: bool, drawBeforeLines: bool) =
+    internal (owner: ContextOwner, backend: ISceneBackend, mesh: MeshHandle, blendMode: BlendMode, doubleSided: bool, drawBeforeLines: bool) =
     let buf =
-        DynamicBatchBuffer (backend, staging, Packing.InstanceBytes, 16, 1, nameof InstanceBatch)
+        DynamicBatchBuffer (owner, backend, Packing.InstanceBytes, 16, 1, nameof InstanceBatch)
 
     let single = [| Instance3D () |]
     let alphaBlend = blendMode = BlendMode.AlphaBlend
+
+    member internal _.Validate(expected: ContextOwner) =
+        owner.CheckOwner (expected)
+        buf.EnsureAlive ()
+        mesh.Validate (expected)
 
     /// <summary>Mesh geometry instanced by this batch.</summary>
     member _.Mesh = mesh
@@ -349,7 +348,7 @@ type InstanceBatch
 
         let written =
             if instances.Length > 0 then
-                Packing.instances staging instances
+                Packing.instancesAt 0 buf.Shadow instances
             else
                 0
 
@@ -366,7 +365,7 @@ type InstanceBatch
     /// <summary>Updates a contiguous sub-range of `Instance3D` records starting at `startIndex`.</summary>
     member _.UpdateRange(startIndex: int, instances: ReadOnlySpan<Instance3D>) =
         if buf.BeginUpdateRange (startIndex, instances.Length) then
-            let written = Packing.instances staging instances
+            let written = Packing.instancesAt (startIndex * 24) buf.Shadow instances
             buf.EndUpdateRange (startIndex, written)
 
     /// <summary>Updates a contiguous sub-range of `Instance3D` records from an array starting at `startIndex`.</summary>
@@ -400,9 +399,13 @@ type InstanceBatch
 /// Consecutive vertex pairs `(2k, 2k+1)` form independent 3D line segments.
 /// </summary>
 [<Sealed>]
-type LineBatch internal (backend: ISceneBackend, staging: PackBuffer) =
+type LineBatch internal (owner: ContextOwner, backend: ISceneBackend) =
     let buf =
-        DynamicBatchBuffer (backend, staging, Packing.LineVertexBytes, 64, 2, nameof LineBatch)
+        DynamicBatchBuffer (owner, backend, Packing.LineVertexBytes, 64, 2, nameof LineBatch)
+
+    member internal _.Validate(expected: ContextOwner) =
+        owner.CheckOwner (expected)
+        buf.EnsureAlive ()
 
     /// <summary>Active endpoint vertex count (always rounded down to an even number).</summary>
     member _.VertexCount = buf.Count
@@ -417,7 +420,7 @@ type LineBatch internal (backend: ISceneBackend, staging: PackBuffer) =
 
         let written =
             if evenLength > 0 then
-                Packing.lineVertices staging vertices evenLength
+                Packing.lineVerticesAt 0 buf.Shadow vertices evenLength
             else
                 0
 
@@ -453,7 +456,9 @@ type LineBatch internal (backend: ISceneBackend, staging: PackBuffer) =
             invalidArg (nameof vertices) $"LineBatch UpdateRange requires an even number of vertices, got {vertices.Length}."
 
         if buf.BeginUpdateRange (startVertex, vertices.Length) then
-            let written = Packing.lineVertices staging vertices vertices.Length
+            let written =
+                Packing.lineVerticesAt (startVertex * 8) buf.Shadow vertices vertices.Length
+
             buf.EndUpdateRange (startVertex, written)
 
     /// <summary>Updates a contiguous sub-range of `LineVertex3D` endpoints from an array starting at an even `startVertex`.</summary>
@@ -478,9 +483,13 @@ type LineBatch internal (backend: ISceneBackend, staging: PackBuffer) =
 /// Supports both anti-aliased visual rendering and 1x1 GPU picking.
 /// </summary>
 [<Sealed>]
-type DiscBatch internal (backend: ISceneBackend, staging: PackBuffer) =
+type DiscBatch internal (owner: ContextOwner, backend: ISceneBackend) =
     let buf =
-        DynamicBatchBuffer (backend, staging, Packing.DiscBytes, 32, 1, nameof DiscBatch)
+        DynamicBatchBuffer (owner, backend, Packing.DiscBytes, 32, 1, nameof DiscBatch)
+
+    member internal _.Validate(expected: ContextOwner) =
+        owner.CheckOwner (expected)
+        buf.EnsureAlive ()
 
     /// <summary>Active billboard disc count uploaded to the GPU.</summary>
     member _.Count = buf.Count
@@ -489,7 +498,11 @@ type DiscBatch internal (backend: ISceneBackend, staging: PackBuffer) =
     member _.UpdateDiscs(discs: ReadOnlySpan<DiscInstance3D>) =
         buf.BeginReplace discs.Length
 
-        let written = if discs.Length > 0 then Packing.discs staging discs else 0
+        let written =
+            if discs.Length > 0 then
+                Packing.discsAt 0 buf.Shadow discs
+            else
+                0
 
         buf.EndReplace (discs.Length, written)
 
@@ -504,7 +517,7 @@ type DiscBatch internal (backend: ISceneBackend, staging: PackBuffer) =
     /// <summary>Updates a contiguous sub-range of `DiscInstance3D` records starting at `startIndex`.</summary>
     member _.UpdateRange(startIndex: int, discs: ReadOnlySpan<DiscInstance3D>) =
         if buf.BeginUpdateRange (startIndex, discs.Length) then
-            let written = Packing.discs staging discs
+            let written = Packing.discsAt (startIndex * 16) buf.Shadow discs
             buf.EndUpdateRange (startIndex, written)
 
     /// <summary>Updates a contiguous sub-range of `DiscInstance3D` records from an array starting at `startIndex`.</summary>

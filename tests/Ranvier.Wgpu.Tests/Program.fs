@@ -194,6 +194,90 @@ let wgpuContextTests =
     <| testList
         "Ranvier.Wgpu"
         [
+            testCase "wide viewport, merge counts and degenerate geometry"
+            <| fun () ->
+                let vp = ViewportRect.create 1 1 Int32.MaxValue Int32.MaxValue
+                Expect.isTrue (vp.Contains (1, Int32.MaxValue)) "half-open maximum endpoint"
+                let plane = SectionPlane.create Vector3.Zero 3f
+                Expect.equal plane SectionPlane.disabled "zero plane is disabled"
+
+                let m =
+                    Camera3D.viewMatrix
+                        { frontCamera with
+                            Position = Vector3.UnitZ
+                            Target = Vector3.Zero
+                            Up = Vector3.UnitZ
+                        }
+
+                Expect.floatClose Accuracy.medium (float (m.GetDeterminant ())) 1. "orthonormal view"
+                let tube = MeshBuilder ()
+
+                tube.AddTube (
+                    ReadOnlySpan<Vector3>([| Vector3.Zero; Vector3.Zero; Vector3.UnitY; Vector3.UnitY |]),
+                    1f,
+                    4,
+                    RgbaColor.white,
+                    RgbaColor.white
+                )
+
+                for v in tube.ToMeshData().Vertices do
+                    Expect.isTrue (Single.IsFinite (v.Normal.LengthSquared ())) "finite normal"
+
+                let repeated =
+                    { MeshData.empty with
+                        Indices = Array.zeroCreate 65536
+                    }
+
+                Expect.throwsT<ArgumentException>
+                    (fun () ->
+                        MeshData.merge (Array.create 32768 repeated)
+                        |> ignore)
+                    "reject before allocating"
+
+            testCase "nested WGSL comments hide optional entry points"
+            <| fun () ->
+                let wgsl =
+                    MagentaMeshOnlyWgsl
+                    + "\n/* outer /* inner */ fn vs_line() {} */"
+
+                Expect.equal (WgpuContext.ValidateWgsl wgsl) (Ok ()) "commented entry point"
+
+            testCase "reject foreign and disposed draw resources before encoding"
+            <| fun () ->
+                use ctx = new WgpuContext (initialWidth = 8, initialHeight = 8)
+                use other = new WgpuContext (initialWidth = 8, initialHeight = 8)
+                use mesh = ctx.UploadMesh (Primitives.unitBox ())
+                use batch = ctx.CreateSingleBatch mesh
+                use line = other.CreateLineBatch ()
+                use disc = other.CreateDiscBatch ()
+                let scene = ScenePass.create frontCamera
+                let foreign = scene |> ScenePass.withBatches [| batch |]
+                Expect.throwsT<ArgumentException> (fun () -> other.Render foreign |> ignore) "foreign batch"
+                Expect.throwsT<ArgumentException> (fun () -> other.Pick (1, 1, foreign) |> ignore) "foreign pick"
+
+                for foreign in
+                    [
+                        scene |> ScenePass.withLines [| line |]
+                        scene |> ScenePass.withDiscs [| disc |]
+                    ] do
+                    Expect.throwsT<ArgumentException> (fun () -> ctx.Render foreign |> ignore) "foreign empty geometry"
+
+                Expect.throwsT<ArgumentException> (fun () -> other.CreateBatch mesh |> ignore) "foreign mesh"
+                mesh.Dispose ()
+                let stale = scene |> ScenePass.withBatches [| batch |]
+                Expect.throwsT<ObjectDisposedException> (fun () -> ctx.Pick (1, 1, stale) |> ignore) "dead mesh"
+                Expect.throwsT<ObjectDisposedException> (fun () -> ctx.Render stale |> ignore) "dead mesh"
+                other.Dispose ()
+
+                for action in
+                    [
+                        (fun () -> other.Resize (8, 8))
+                        (fun () -> line.Resize 2)
+                        (fun () -> disc.Resize 1)
+                        (fun () -> other.UploadMesh MeshData.empty |> ignore)
+                    ] do
+                    Expect.throwsT<ObjectDisposedException> action "dead owner"
+
             testCase "a context with custom WGSL that keeps the stock entry points draws a line batch and a disc batch"
             <| fun () ->
                 let custom =
