@@ -1,5 +1,5 @@
 ---
-last_commit_released: 7164e7ae5993e0c24be26a5e4db297ce08ec37c9
+last_commit_released: 1fdf236a3402b4591868336156123d51248a24c5
 include:
   - ../Ranvier.Wgpu/Types.fs
   - ../Ranvier.Wgpu/Primitives.fs
@@ -17,6 +17,14 @@ updaters:
 # Changelog
 
 This changelog is generated from conventional commits by [EasyBuild.ShipIt](https://github.com/easybuild-org/EasyBuild.ShipIt).
+
+## 0.4.0 - 2026-11-30
+
+### ⚡ Performance Improvements
+
+* *(wgpu)* Lift B0 lifecycle/fence/arithmetic guards, deduplicate mesh bindings, and pack browser batches directly (#28) ([918b767](https://github.com/ranvier-org/Ranvier.Wgpu/commit/918b767215c6a65cfd833a9460b28d3885b679e9))
+
+<strong><small>[View changes on Github](https://github.com/ranvier-org/Ranvier.Wgpu/compare/7164e7ae5993e0c24be26a5e4db297ce08ec37c9..1fdf236a3402b4591868336156123d51248a24c5)</small></strong>
 
 ## 0.3.1 - 2026-11-23
 
