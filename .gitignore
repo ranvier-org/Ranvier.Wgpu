@@ -21,3 +21,4 @@ samples/FableRanvierWgpuWaves/generated/
 samples/FableRanvierWgpuWaves/dist/
 /.artifacts/build/
 /.config/.tool-restore/
+/.artifacts/build-retired/
