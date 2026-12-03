@@ -19,3 +19,5 @@ tests/Fable.Ranvier.Wgpu.Tests/golden/scene.json
 tests/Fable.Ranvier.Wgpu.Tests/golden/scene.rgba
 samples/FableRanvierWgpuWaves/generated/
 samples/FableRanvierWgpuWaves/dist/
+/.artifacts/build/
+/.config/.tool-restore/

@@ -1,0 +1,3 @@
+open Ranvier.Wgpu
+let c = RgbaColor.fromHex "#0ea5e9"
+printfn "%f" c.B
