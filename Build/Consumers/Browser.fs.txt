@@ -1,0 +1,21 @@
+module Consumer
+open System.Numerics
+open Fickl.Core
+open Ranvier.Wgpu
+let draw (canvas: obj) =
+    jsAsync {
+        let! ctx = WgpuContext.CreateAsync (canvas)
+        let mesh = ctx.UploadMesh (Primitives.unitIcosphere 3)
+        let batch = ctx.CreateBatch mesh
+        batch.SetSingle (Instance3D.sphere Vector3.Zero 2.0f (RgbaColor.fromHex "#3b82f6") 0.28f 1u InstanceFlags.None)
+        let camera = Camera3D.orbit Vector3.Zero 0.6f 0.4f 5.0f 45.0f
+        let pass =
+            ScenePass.create camera
+            |> ScenePass.withClear (RgbaColor.fromHex "#090d16")
+            |> ScenePass.withBatches [| batch |]
+        ctx.Render pass |> ignore
+        let! hit = ctx.PickAsync (ctx.Width / 2, ctx.Height / 2, pass)
+        return hit
+    }
+let color = RgbaColor.fromHex "#0ea5e9"
+printfn "blue %.3f; glsl %b; backend %A" color.B (GlslShaders.DefaultSceneGlsl.Length > 0) WgpuBrowserBackend.Auto

@@ -65,22 +65,8 @@ jobs:
         uses: NuGet/login@v1
         with:
           user: ${{ vars.NUGET_USER || 'shayan.habibi' }}
+      - uses: ./.github/actions/cache-build
       - name: Publish packages validated by CI
         env:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          pkgs=(bin/*.nupkg)
-          test "${#pkgs[@]}" -gt 0
-          # Push Ranvier.Wgpu first so Ranvier.Wgpu.Sdl's dependency is already present
-          for pkg in "${pkgs[@]}"; do
-            if [[ "$(basename "$pkg")" == Ranvier.Wgpu.[0-9]* ]]; then
-              dotnet nuget push "$pkg" --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
-            fi
-          done
-          for pkg in "${pkgs[@]}"; do
-            if [[ "$(basename "$pkg")" != Ranvier.Wgpu.[0-9]* ]]; then
-              dotnet nuget push "$pkg" --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
-            fi
-          done
+        run: ./build.sh publish

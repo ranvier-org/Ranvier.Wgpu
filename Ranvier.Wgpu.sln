@@ -27,6 +27,8 @@ Project("{F2A71F9B-5D33-465A-A702-920D77279786}") = "Fable.Ranvier.Wgpu.Golden",
 EndProject
 Project("{F2A71F9B-5D33-465A-A702-920D77279786}") = "FableRanvierWgpuWaves", "samples\FableRanvierWgpuWaves\FableRanvierWgpuWaves.fsproj", "{8BDD5417-2422-4CDA-8389-10FC5C429EBE}"
 EndProject
+Project("{F2A71F9B-5D33-465A-A702-920D77279786}") = "Build", "Build\Build.fsproj", "{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -145,6 +147,18 @@ Global
 		{8BDD5417-2422-4CDA-8389-10FC5C429EBE}.Release|x64.Build.0 = Release|Any CPU
 		{8BDD5417-2422-4CDA-8389-10FC5C429EBE}.Release|x86.ActiveCfg = Release|Any CPU
 		{8BDD5417-2422-4CDA-8389-10FC5C429EBE}.Release|x86.Build.0 = Release|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Debug|x64.Build.0 = Debug|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Debug|x86.Build.0 = Debug|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Release|Any CPU.Build.0 = Release|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Release|x64.ActiveCfg = Release|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Release|x64.Build.0 = Release|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Release|x86.ActiveCfg = Release|Any CPU
+		{5D2AD5BF-F7A3-4376-9B59-1928615BB82B}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

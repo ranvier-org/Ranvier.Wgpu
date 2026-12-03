@@ -51,12 +51,10 @@ the engine:
 ```text
 Ranvier.Wgpu/
 ├── pins.json                   # Pinned wgpu-native v29.0.1.1 release + SHA-256 digests across 6 RIDs
-├── scripts/
-│   └── fetch_wgpu_native.py    # Verifies SHA-256 digests and stages runtimes/<rid>/native/*
+├── Build/                      # Typed commands, runtime fetcher, and bindings generator
 ├── headers/webgpu/             # Official wgpu-native v29.0.1.1 C headers (webgpu.h, wgpu.h)
 ├── tools/
-│   ├── type_map.json           # Declarative C-to-F# primitive, typedef, keyword & union mapping
-│   └── gen_bindings.py         # Deterministic header generator -> Generated/WgpuBindings.fs
+│   └── type_map.json           # Declarative C-to-F# primitive, typedef, keyword & union mapping
 ├── src/
 │   ├── Ranvier.Wgpu/           # Core WebGPU 3D engine (IsAotCompatible=true, multi-RID wgpu_native)
 │   ├── Ranvier.Wgpu.Sdl/       # Opt-in zero-copy SDL/WebCore shared GPU surface bridge (+ .Traced)
@@ -69,15 +67,20 @@ Ranvier.Wgpu/
 
 ## Building, Testing, & Running Samples
 
-```powershell
+Use `./build.sh` from Bash and `.\build.cmd` from Windows command prompt or PowerShell.
+The first invocation needs Python, the .NET SDK, and the platform's NativeAOT toolchain.
+Subsequent invocations reuse the native command until its inputs change.
+Run `./build.sh --schema` to list commands or `./build.sh tui` for the interactive interface.
+
+```bash
 # Fetch pinned wgpu-native runtime binaries (verified against pins.json SHA-256 digests)
-python scripts/fetch_wgpu_native.py
+./build.sh fetch
 
 # Build entire solution in Release (0 warnings, 0 errors, WarnOn=3390)
-dotnet build Ranvier.Wgpu.sln -c Release --no-incremental
+./build.sh build
 
 # Run hardware GPU surface compositing & lifecycle test suite
-dotnet run --project tests/Ranvier.Wgpu.Tests -c Release
+./build.sh test
 
 # Run interactive BIM sample (or add `-- --smoke` for headless verification)
 dotnet run --project samples/RanvierWgpuBim -c Release
@@ -86,10 +89,7 @@ dotnet run --project samples/RanvierWgpuBim -c Release
 dotnet run --project samples/RanvierWgpuAtlas -c Release
 
 # Pack NuGet packages (untraced + traced)
-dotnet pack src/Ranvier.Wgpu/Ranvier.Wgpu.fsproj -c Release -o artifacts/nupkg
-dotnet pack src/Ranvier.Wgpu.Sdl/Ranvier.Wgpu.Sdl.fsproj -c Release -o artifacts/nupkg
-dotnet pack src/Ranvier.Wgpu.Sdl/Ranvier.Wgpu.Sdl.fsproj -c Release -p:RanvierTrace=true -o artifacts/nupkg
-dotnet pack src/Fable.Ranvier.Wgpu/Fable.Ranvier.Wgpu.fsproj -c Release -o artifacts/nupkg
+./build.sh pack
 ```
 
 ## License
