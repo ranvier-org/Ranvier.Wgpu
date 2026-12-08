@@ -6,8 +6,8 @@
     <LangVersion>latest</LangVersion>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Deterministic>true</Deterministic>
-    <RepositoryUrl>https://github.com/ranvier-org/Ranvier.Wgpu</RepositoryUrl>
-    <PackageProjectUrl>https://github.com/ranvier-org/Ranvier.Wgpu</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ranvier-org/Ranvier.Wgpu.NET</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/ranvier-org/Ranvier.Wgpu.NET</PackageProjectUrl>
     <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <Authors>shayanhabibi</Authors>
